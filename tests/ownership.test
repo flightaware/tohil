@@ -1,0 +1,80 @@
+package require tcltest
+namespace import ::tcltest::*
+package require tohil
+
+test ownership-1.1 {helpers available after package require alone} -body {
+    list [tohil::run {print("ok")}] [info commands ::tohil::redirect_stdout_to_python] \
+        [::tohil::pychan finalize dummy]
+} -result {ok ::tohil::redirect_stdout_to_python {}}
+
+test ownership-1.2 {temporary Python wrappers survive conversion to Tcl} -body {
+    tohil::exec {
+        def wrapped():
+            return tohil.tclobj("one two")
+        def wrapped_dict():
+            return tohil.tcldict("abc 123")
+    }
+    set result [tohil::call wrapped]
+    set other [tohil::call wrapped_dict]
+    list [llength $result] [dict get $other abc] [tohil::eval {tohil.tclobj("ok")}]
+} -result {2 123 ok}
+
+test ownership-1.3 {None and builtins stay usable over repeated calls} -body {
+    tohil::exec {
+        def is_none(x):
+            return x is None
+    }
+    for {set i 0} {$i < 20} {incr i} {
+        if {![tohil::call is_none tohil::NONE]} {error "missing None"}
+        if {[tohil::call len abc] != 3} {error "wrong length"}
+    }
+    tohil::call -nonevalue special is_none special
+} -result 1
+
+test ownership-1.4 {argument and keyword conversion preserve NUL} -body {
+    tohil::exec {def sizes(arg, key): return [len(arg), len(key)]}
+    set s "a\x00b"
+    tohil::call -kwlist [list key $s] sizes $s
+} -result {3 3}
+
+test ownership-1.5 {errors in returned containers unwind and leave the bridge usable} -body {
+    tohil::exec {
+        class BrokenString:
+            def __str__(self):
+                raise ValueError("failed conversion")
+        def broken():
+            return {"key": [1, BrokenString()]}
+    }
+    set rc [catch {tohil::call broken} message options]
+    list $rc $message [lrange [dict get $options -errorcode] 0 1] [tohil::eval {2+2}]
+} -result {1 {failed conversion} {PYTHON ValueError} 4}
+
+test ownership-1.6 {invalid call arguments do not contaminate the next call} -body {
+    list [catch {tohil::call -kwlist {odd} len}] \
+         [catch {tohil::call -kwlist {} -kwlist {} len}] \
+         [catch {tohil::call -kwlist {} nonexistent}] \
+         [tohil::call len hello]
+} -result {1 1 1 5}
+
+test ownership-1.7 {a child with a registered Python callback can be deleted} -body {
+    set child [interp create]
+    try {
+        $child eval {
+            package require tohil
+            tohil::exec {tohil.register_callback("answer", lambda: 42)}
+            answer
+        }
+    } finally {
+        interp delete $child
+    }
+} -result 42
+
+test ownership-1.8 {unload preserves callbacks held by a live interpreter} -body {
+    set loaded [lsearch -inline -index 1 -exact [info loaded] Tohil]
+    set library [lindex $loaded 0]
+    set rc [catch {unload $library Tohil} message]
+    list $rc $message [expr {[llength [info commands ::tohil::call]] == 1}] \
+        [tohil::call len abc]
+} -result {1 {cannot unload tohil from a live interpreter} 1 3}
+
+::tcltest::cleanupTests

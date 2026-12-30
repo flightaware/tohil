@@ -264,7 +264,7 @@ class TestTclObj(unittest.TestCase):
         assert(ti == i | j)
 
     @given(st.integers(0, 2**63-1), st.integers(0, 2**63-1))
-    def test_tclobj_math19(self, i, j):
+    def test_inplace_and(self, i, j):
         """exercise tohil.tclobj "inplace bitwise and" math ops"""
         ti = tohil.tclobj(i)
         tj = tohil.tclobj(j)

@@ -1,14 +1,16 @@
 # -*- tcl -*-
 # Tcl package index file, version 1.1
-#
-if {[package vsatisfies [package provide Tcl] 9.0]} {
-    package ifneeded @PACKAGE_NAME@ @PACKAGE_VERSION@ [list apply [list dir {
-	load [file join $dir @PKG_LIB_FILE9@] [string totitle @PACKAGE_NAME@]
-	package provide tohil @PACKAGE_VERSION@
-    }] $dir]
-} else {
-    package ifneeded @PACKAGE_NAME@ @PACKAGE_VERSION@ [list apply [list dir {
-	load [file join $dir @PKG_LIB_FILE8@] [string totitle @PACKAGE_NAME@]
-	package provide tohil @PACKAGE_VERSION@
-    }] $dir]
-}
+package ifneeded @PACKAGE_NAME@ @PACKAGE_VERSION@ [list apply [list dir {
+    if {[package vsatisfies [package provide Tcl] 9.0]} {
+        load [file join $dir @PKG_LIB_FILE9@] [string totitle @PACKAGE_NAME@]
+    } else {
+        load [file join $dir @PKG_LIB_FILE8@] [string totitle @PACKAGE_NAME@]
+    }
+    # make install places the helper next to the library.
+    set helper [file join $dir tohil.tcl]
+    if {![file exists $helper]} {
+        set helper [file join $dir tclsrc tohil.tcl]
+    }
+    source $helper
+    package provide @PACKAGE_NAME@ @PACKAGE_VERSION@
+}] $dir]

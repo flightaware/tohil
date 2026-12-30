@@ -103,7 +103,7 @@ class ShadowDict(_MutableMapping):
     def __init__(self, tcl_array, *, default=None, to=None):
         self.tcl_array = tcl_array
         if to is None:
-            self.to_type = tohil.tclobj
+            self.to_type = tclobj
         else:
             self.to_type = to
 
@@ -160,6 +160,8 @@ class ShadowDict(_MutableMapping):
             to = self.to_type
         if exists(f"{self.tcl_array}({key})"):
             return getvar(f"{self.tcl_array}({key})", to=to)
+        if default is None and to is not str:
+            return None
         return convert(default, to=to)
 
     def pop(self, key, *args, to=None):
@@ -209,7 +211,7 @@ def package_require(package, version=""):
 def use_vhost(vhost=""):
     if vhost == "":
         vhost = "production"
-    return tohil.call("use_vhost", vhost)
+    return call("use_vhost", vhost)
 
 
 #
@@ -436,7 +438,7 @@ class TclProc:
         else:
             return f"<class 'TclProc' '{self.proc}', c-function>"
 
-    def set_to(to):
+    def set_to(self, to):
         self.to_type = to
 
     def __call__(self, *args, **kwargs):
@@ -488,7 +490,8 @@ class TclProc:
             to_type = self.to_type
 
         nargs = len(args)
-        if nargs + len(kwargs) > len(self.proc_args) and self.proc_args[-1] != "args":
+        variadic = self.proc_args[-1:] == ["args"]
+        if nargs + len(kwargs) > len(self.proc_args) and not variadic:
             raise TypeError(
                 f"too many arguments specified to be passed to tcl proc '{self.proc}'"
             )
@@ -521,7 +524,7 @@ class TclProc:
         for arg_name in self.proc_args:
             if pos >= nargs:
                 break
-            if arg_name != "args":
+            if not (variadic and arg_name == "args"):
                 if arg_name not in final:
                     # a position parameter has been fulfilled
                     final[arg_name] = args[pos]
@@ -551,13 +554,13 @@ class TclProc:
         # missing, it's an error.
         for arg_name in self.proc_args:
             # it's ok if args is missing
-            if not arg_name in final and arg_name != "args":
+            if not arg_name in final and not (variadic and arg_name == "args"):
                 raise TypeError(f"required arg '{arg_name}' missing")
 
         # assemble the final argument list in the correct order for the proc
         final_arg_list = list()
         for arg_name in self.proc_args:
-            if arg_name != "args":
+            if not (variadic and arg_name == "args"):
                 final_arg_list.append(final[arg_name])
             else:
                 # it's "args". if we have args (because we may not, if there
