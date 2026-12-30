@@ -20,7 +20,8 @@
 #include <assert.h>
 #include <dlfcn.h>
 
-#include <math.h>
+#include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -42,6 +43,7 @@
 // This is handled by tclconfig for Tcl, but it is still needed for python
 #ifndef TCL_SIZE_MAX
 #define Tcl_Size int
+#define TCL_SIZE_MAX INT_MAX
 #endif
 
 typedef struct {
@@ -49,8 +51,10 @@ typedef struct {
     PyThreadState *child;
 } TohilPyterps;
 
-// leave in asserts
-#undef NDEBUG
+// The Tcl library and Python extension can be distinct dynamic images.
+// Publish the Python image's types without changing the existing association.
+#define TOHIL_ASSOC_TYPES "tohil_python_types"
+#define TOHIL_ASSOC_OWNER "tohil_interp_owner"
 
 // forward definitions
 
@@ -62,6 +66,7 @@ typedef struct {
     PyObject_HEAD;
     PyObject *to;
     Tcl_Interp *interp;
+    PyObject *owner;
     Tcl_Obj *tclvar;
     Tcl_Obj *tclobj;
 } TohilTclObj;
@@ -88,7 +93,32 @@ static PyObject *TohilTclObj_FromTclObj(Tcl_Interp *interp, Tcl_Obj *obj);
 
 typedef struct {
     Tcl_Interp *interp;
+    PyObject *owner;
 } TohilModuleState;
+
+// Python-created interpreters are owned by a shared capsule. The module,
+// wrappers and cursors keep it alive. Tcl-created interpreters own themselves.
+static PyObject *
+interp_owner(Tcl_Interp *interp)
+{
+    PyObject *owner = Tcl_GetAssocData(interp, TOHIL_ASSOC_OWNER, NULL);
+    Py_XINCREF(owner);
+    return owner;
+}
+
+static void
+delete_python_interp(PyObject *capsule)
+{
+    // Tcl interpreters can only be destroyed by their creating thread.
+    if (PyCapsule_GetContext(capsule) != Tcl_GetCurrentThread())
+        return;
+    Tcl_Interp *interp = PyCapsule_GetPointer(capsule, TCL_TCL_INTERP_CAPSULE_NAME);
+    if (interp) {
+        Tcl_DeleteAssocData(interp, TOHIL_ASSOC_OWNER);
+        Tcl_DeleteInterp(interp);
+    }
+}
+
 
 #define tohilstate(o) ((TohilModuleState *)PyModule_GetState(o))
 
@@ -96,51 +126,6 @@ typedef struct {
 
 #define TOHIL_NONE_SENTINEL "tohil::NONE"
 
-/* _float_div_mod - compute floordiv and mod of two doubles
-   using the same algorithm as Python's // and % operators.
-   The result is floordiv and mod, which are both doubles.
-   The result is floordiv = floor(vx/wx) and mod = vx - wx*floordiv.
-   The result is floordiv is the same sign as wx, and mod is the same
-   sign as wx.  If wx == 0.0, then floordiv is set to 0.0 and mod is
-   set to NaN.
-*/
-static void
-_float_div_mod(double vx, double wx, double *floordiv, double *mod)
-{
-    double div;
-    *mod = fmod(vx, wx);
-    /* fmod is typically exact, so vx-mod is *mathematically* an
-       exact multiple of wx.  But this is fp arithmetic, and fp
-       vx - mod is an approximation; the result is that div may
-       not be an exact integral value after the division, although
-       it will always be very close to one.
-    */
-    div = (vx - *mod) / wx;
-    if (*mod) {
-        /* ensure the remainder has the same sign as the denominator */
-        if ((wx < 0) != (*mod < 0)) {
-            *mod += wx;
-            div -= 1.0;
-        }
-    }
-    else {
-        /* the remainder is zero, and in the presence of signed zeroes
-           fmod returns different results across platforms; ensure
-           it has the same sign as the denominator. */
-        *mod = copysign(0.0, wx);
-    }
-    /* snap quotient to nearest integral value */
-    if (div) {
-        *floordiv = floor(div);
-        if (div - *floordiv > 0.5) {
-            *floordiv += 1.0;
-        }
-    }
-    else {
-        /* div is zero - get the same sign as the true quotient */
-        *floordiv = copysign(0.0, vx / wx); /* zero w/ sign of vx/wx */
-    }
-}
 
 // tohil_TclObjIsNoneSentinel - return true if a Tcl object matches the
 // tohil "none" sentinel, else false. A non-null sentinel overrides the
@@ -174,15 +159,12 @@ tohil_TclObjToUTF8DString(Tcl_Interp *interp, Tcl_Obj *obj, Tcl_DString *ds)
 // Use a DString for buffering.
 //
 static char *
-tohil_UTF8ToTclDString(Tcl_Interp *interp, char *utf8String, int utf8StringLen, Tcl_DString *ds)
+tohil_UTF8ToTclDString(Tcl_Interp *interp, const char *utf8String, Tcl_Size utf8StringLen, Tcl_DString *ds)
 {
     static Tcl_Encoding utf8encoding = NULL;
     if (!utf8encoding)
         utf8encoding = Tcl_GetEncoding(interp, "utf-8");
-    // Accepts -1 for string length but try to avoid it.
-    if (utf8StringLen == -1) {
-        utf8StringLen = strlen(utf8String);
-    }
+
     return Tcl_ExternalToUtfDString(utf8encoding, utf8String, utf8StringLen, ds);
 }
 
@@ -193,6 +175,10 @@ static int
 tohil_UndentPython(Tcl_Interp *interp, char *string)
 {
     char *indent = malloc(strlen(string) + 1);
+    if (!indent) {
+        PyErr_NoMemory();
+        return TCL_ERROR;
+    }
     char *code_ptr = string;
     char *indent_ptr = indent;
     int seen_code = 0;
@@ -212,7 +198,7 @@ tohil_UndentPython(Tcl_Interp *interp, char *string)
             continue;
         }
         // Got some code, we have an indent
-        if (!isspace(*code_ptr)) {
+        if (!isspace((unsigned char)*code_ptr)) {
             seen_code = 1;
             *indent_ptr = '\0';
             break;
@@ -242,7 +228,7 @@ tohil_UndentPython(Tcl_Interp *interp, char *string)
                 // Look for mismatches
                 if (*indent_ptr != *code_ptr) {
                     // Fast forward to end of line
-                    while (*code_ptr != '\n' && isspace(*code_ptr))
+                    while (*code_ptr != '\n' && isspace((unsigned char)*code_ptr))
                         code_ptr++;
                     // Mismatch on blank line, ignore
                     if (!*code_ptr || *code_ptr == '\n')
@@ -263,473 +249,268 @@ tohil_UndentPython(Tcl_Interp *interp, char *string)
     return TCL_OK;
 }
 
-//
-// turn a tcl list into a python list
-//
-static PyObject *
-tclListObjToPyListObject(Tcl_Interp *interp, Tcl_Obj *inputObj)
-{
-    Tcl_Obj **list;
-    Tcl_Size count;
-
-    if (Tcl_ListObjGetElements(interp, inputObj, &count, &list) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
-    }
-
-    PyObject *plist = PyList_New(count);
-
-    for (int i = 0; i < count; i++) {
-        Tcl_DString ds;
-        PyList_SET_ITEM(plist, i, Py_BuildValue("s", tohil_TclObjToUTF8DString(interp, list[i], &ds)));
-        Tcl_DStringFree(&ds);
-    }
-
-    return plist;
-}
-
-//
-// turn a tcl list into a python set
-//
-static PyObject *
-tclListObjToPySetObject(Tcl_Interp *interp, Tcl_Obj *inputObj)
-{
-    Tcl_Obj **list;
-    Tcl_Size count;
-
-    if (Tcl_ListObjGetElements(interp, inputObj, &count, &list) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
-    }
-
-    PyObject *pset = PySet_New(NULL);
-
-    for (int i = 0; i < count; i++) {
-        Tcl_DString ds;
-        if (PySet_Add(pset, Py_BuildValue("s", tohil_TclObjToUTF8DString(interp, list[i], &ds))) < 0) {
-            // no need to set a python error; PySet_Add will do it
-            return NULL;
-        }
-        Tcl_DStringFree(&ds);
-    }
-
-    return pset;
-}
-
-//
-// turn a tcl list into a python tuple
-//
-static PyObject *
-tclListObjToPyTupleObject(Tcl_Interp *interp, Tcl_Obj *inputObj)
-{
-    Tcl_Obj **list;
-    Tcl_Size count;
-
-    if (Tcl_ListObjGetElements(interp, inputObj, &count, &list) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
-    }
-
-    PyObject *ptuple = PyTuple_New(count);
-
-    for (int i = 0; i < count; i++) {
-        Tcl_DString ds;
-        PyTuple_SET_ITEM(ptuple, i, Py_BuildValue("s", tohil_TclObjToUTF8DString(interp, list[i], &ds)));
-        Tcl_DStringFree(&ds);
-    }
-
-    return ptuple;
-}
-
-//
-// turn a tcl list of key-value pairs into a python dict
-//
-static PyObject *
-tclListObjToPyDictObject(Tcl_Interp *interp, Tcl_Obj *inputObj)
-{
-    Tcl_Obj **list;
-    Tcl_Size count;
-
-    if (Tcl_ListObjGetElements(interp, inputObj, &count, &list) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
-    }
-
-    if (count % 2 != 0) {
-        // list doesn't have an even number of elements
-        PyErr_SetString(PyExc_TypeError, "list doesn't have an even number of elements");
-        return NULL;
-    }
-
-    PyObject *pdict = PyDict_New();
-
-    for (int i = 0; i < count; i += 2) {
-        Tcl_DString kds, vds;
-        char *key = tohil_TclObjToUTF8DString(interp, list[i], &kds);
-        char *val = tohil_TclObjToUTF8DString(interp, list[i + 1], &vds);
-        PyDict_SetItem(pdict, Py_BuildValue("s", key), Py_BuildValue("s", val));
-        Tcl_DStringFree(&kds);
-        Tcl_DStringFree(&vds);
-    }
-
-    return pdict;
-}
-
-//
-// turn a tcl list of key-value pairs into a python dict,
-// where the values are tclobjs
-//
-static PyObject *
-tclListObjToPyDictTclObjects(Tcl_Interp *interp, Tcl_Obj *inputObj)
-{
-    Tcl_Obj **list;
-    Tcl_Size count;
-
-    if (Tcl_ListObjGetElements(interp, inputObj, &count, &list) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
-    }
-
-    if (count % 2 != 0) {
-        // list doesn't have an even number of elements
-        PyErr_SetString(PyExc_TypeError, "list doesn't have an even number of elements");
-        return NULL;
-    }
-
-    PyObject *pdict = PyDict_New();
-
-    for (int i = 0; i < count; i += 2) {
-        Tcl_DString kds;
-        char *key = tohil_TclObjToUTF8DString(interp, list[i], &kds);
-        PyDict_SetItem(pdict, Py_BuildValue("s", key), TohilTclObj_FromTclObj(interp, list[i + 1]));
-        Tcl_DStringFree(&kds);
-    }
-
-    return pdict;
-}
-
-//
-// Convert a Python UTF8 string to a Tcl "WTF-8" string.
-//
-static int
-tohil_UTF8ToTcl(Tcl_Interp *interp, char *src, int srclen, char **res, int *reslen)
-{
-    static Tcl_Encoding utf8encoding = NULL;
-    int buflen = srclen;
-    char *buf = ckalloc(buflen + 4);
-    int written;
-    int result;
-    if (!utf8encoding)
-        utf8encoding = Tcl_GetEncoding(interp, "utf-8");
-
-    while (1) {
-        result = Tcl_ExternalToUtf(interp, utf8encoding, src, srclen, 0, NULL, buf, buflen + 4, NULL, &written, NULL);
-        if (result == TCL_OK) {
-            *res = buf;
-            *reslen = written;
-            return TCL_OK;
-        }
-        if (result == TCL_CONVERT_NOSPACE) {
-            ckfree(buf);
-            buflen *= 2;
-            buf = ckalloc(buflen + 4);
-            continue;
-        }
-        ckfree(buf);
-        return result;
-    }
-}
-
-//
-// Convert a Tcl "WTF-8" string to a Python UTF8 string
-//
-static int
-tohil_TclToUTF8(Tcl_Interp *interp, char *src, int srclen, char **res, int *reslen)
-{
-    static Tcl_Encoding utf8encoding = NULL;
-    int buflen = srclen;
-    char *buf = ckalloc(buflen + 4);
-    int written;
-    if (!utf8encoding)
-        utf8encoding = Tcl_GetEncoding(interp, "utf-8");
-    int result;
-
-    while (1) {
-        result = Tcl_UtfToExternal(interp, utf8encoding, src, srclen, 0, NULL, buf, buflen + 4, NULL, &written, NULL);
-        if (result == TCL_OK) {
-            *res = buf;
-            *reslen = written;
-            return TCL_OK;
-        }
-        if (result == TCL_CONVERT_NOSPACE) {
-            ckfree(buf);
-            buflen *= 2;
-            buf = ckalloc(buflen + 4);
-            continue;
-        }
-        ckfree(buf);
-        return result;
-    }
-}
-
-#ifdef UNUSED
-//
-// turn a tcl object into a python object by trying to convert it as a boolean,
-// then a long, then a double and finally a string
-//
-// NB not currently used, and could be better by peeking first at the tcl
-// object's internal rep.  i have concerns about using this because the python
-// dev may be surprised to get an int or float back instead of a string.
-// not sure but not ready to get rid of this; it still seems promising
-//
-static PyObject *
-tclObjToPy(Tcl_Interp *interp, Tcl_Obj *tObj)
-{
-    int intValue;
-    Tcl_WideInt wideValue;
-    double doubleValue;
-
-    if (Tcl_GetBooleanFromObj(NULL, tObj, &intValue) == TCL_OK) {
-        PyObject *p = (intValue ? Py_True : Py_False);
-        Py_INCREF(p);
-        return p;
-    }
-
-    if (Tcl_GetWideIntFromObj(NULL, tObj, &wideValue) == TCL_OK) {
-        return PyLong_FromLongLong(wideValue);
-    }
-
-    if (Tcl_GetDoubleFromObj(NULL, tObj, &doubleValue) == TCL_OK) {
-        return PyFloat_FromDouble(doubleValue);
-    }
-
-    int tclStringSize;
-    char *tclString;
-    tclString = Tcl_GetStringFromObj(tObj, &tclStringSize);
-
-    int utf8len;
-    char *utf8string;
-    if (tohil_TclToUTF8(interp, tclString, tclStringSize, &utf8string, &utf8len) != TCL_OK) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
-    }
-    PyObject *pObj = Py_BuildValue("s#", utf8string, utf8len);
-    ckfree(utf8string);
-    return pObj;
-}
-#endif
-
-//
-// convert a python object to a tcl object - amazing code by aidan
-//
+// All conversion helpers that return Tcl_Obj * give the caller one
+// reference, even for an existing wrapper. Consumers release it on every
+// exit, including after handing the value to a Tcl container or result.
 static Tcl_Obj *
-_pyObjToTcl(Tcl_Interp *interp, PyObject *pObj)
+retain_obj(Tcl_Obj *obj)
 {
-    Tcl_Obj *tObj;
-    PyObject *pBytesObj;
-    PyObject *pStrObj;
+    if (obj != NULL)
+        Tcl_IncrRefCount(obj);
+    return obj;
+}
 
-    Py_ssize_t i, len;
-    PyObject *pVal = NULL;
-    Tcl_Obj *tVal;
+static void
+release_obj(Tcl_Obj *obj)
+{
+    if (obj != NULL)
+        Tcl_DecrRefCount(obj);
+}
 
-    PyObject *pItems = NULL;
-    PyObject *pItem = NULL;
-    PyObject *pKey = NULL;
-    Tcl_Obj *tKey;
+static PyObject *
+tcl_string(Tcl_Interp *interp, Tcl_Obj *obj)
+{
+    Tcl_DString ds;
+    const char *utf8 = tohil_TclObjToUTF8DString(interp, obj, &ds);
+    PyObject *value = PyUnicode_DecodeUTF8(utf8, Tcl_DStringLength(&ds), "strict");
+    Tcl_DStringFree(&ds);
+    return value;
+}
 
-    char *utf8string;
-    int utf8len;
+static void
+tcl_error(Tcl_Interp *interp, PyObject *exception)
+{
+    PyObject *msg = tcl_string(interp, Tcl_GetObjResult(interp));
+    if (msg != NULL) {
+        PyErr_SetObject(exception, msg);
+        Py_DECREF(msg);
+    }
+}
 
-    /*
-     * The ordering must always be more 'specific' types first. E.g. a
-     * string also obeys the sequence protocol...but we probably want it
-     * to be a string rather than a list. Suggested order below:
-     * - None -> {}
-     * - True -> 1, False -> 0
-     * - tclobj -> tclobj
-     * - tcldict -> tcldict
-     * - bytes -> tcl byte string
-     * - unicode -> tcl unicode string
-     * - number protocol -> tcl number
-     * - sequence protocol -> tcl list
-     * - mapping protocol -> tcl dict
-     * - other -> error (currently converts to string)
-     *
-     * Note that the sequence and mapping protocol are both determined by __getitem__,
-     * the only difference is that dict subclasses are excluded from sequence.
-     */
+static Tcl_Obj *
+python_string(Tcl_Interp *interp, PyObject *value)
+{
+    Py_ssize_t size;
+    const char *bytes = PyUnicode_AsUTF8AndSize(value, &size);
+    if (bytes == NULL)
+        return NULL;
+    if (size > TCL_SIZE_MAX) {
+        PyErr_SetString(PyExc_OverflowError, "string exceeds Tcl size limit");
+        return NULL;
+    }
+    Tcl_DString ds;
+    const char *str = tohil_UTF8ToTclDString(interp, bytes, (Tcl_Size)size, &ds);
+    Tcl_Obj *obj = retain_obj(Tcl_NewStringObj(str, Tcl_DStringLength(&ds)));
+    Tcl_DStringFree(&ds);
+    return obj;
+}
 
-    if (pObj == Py_None) {
-        tObj = Tcl_NewObj();
-    } else if (pObj == Py_True || pObj == Py_False) {
-        tObj = Tcl_NewBooleanObj(pObj == Py_True);
-    } else if (TohilTclObj_Check(pObj) || TohilTclDict_Check(pObj)) {
-        TohilTclObj *pyTclObj = (TohilTclObj *)pObj;
-        tObj = TohilTclObj_objptr(pyTclObj);
-    } else if (PyBytes_Check(pObj)) {
-        tObj = Tcl_NewByteArrayObj((const unsigned char *)PyBytes_AS_STRING(pObj), PyBytes_GET_SIZE(pObj));
-    } else if (PyUnicode_Check(pObj)) {
-        pBytesObj = PyUnicode_AsUTF8String(pObj);
-        if (pBytesObj == NULL)
-            return NULL;
-        if (tohil_UTF8ToTcl(interp, PyBytes_AS_STRING(pBytesObj), PyBytes_GET_SIZE(pBytesObj), &utf8string, &utf8len) != TCL_OK) {
-            Py_DECREF(pBytesObj);
-            return NULL;
-        }
-        tObj = Tcl_NewStringObj(utf8string, utf8len);
-        ckfree(utf8string);
-        Py_DECREF(pBytesObj);
-    } else if (PyNumber_Check(pObj)) {
-        // we go via string to support arbitrary length numbers
-        if (PyLong_Check(pObj)) {
-            int overflow = 0;
-            // try long conversion
-            long longValue = PyLong_AsLongAndOverflow(pObj, &overflow);
-            if (!overflow)
-                return Tcl_NewLongObj(longValue);
+static Tcl_Obj *
+variable_name(Tcl_Interp *interp, PyObject *name)
+{
+    if (!PyUnicode_Check(name)) {
+        PyErr_SetString(PyExc_TypeError, "variable name must be a string");
+        return NULL;
+    }
+    Py_ssize_t size;
+    const char *utf8 = PyUnicode_AsUTF8AndSize(name, &size);
+    if (!utf8)
+        return NULL;
+    // unset uses Tcl's C-string variable API; accepting NUL here would
+    // address a different variable than getvar or setvar.
+    if (memchr(utf8, 0, size)) {
+        PyErr_SetString(PyExc_ValueError, "variable name contains NUL");
+        return NULL;
+    }
+    return python_string(interp, name);
+}
 
-            // not big enough try long long conversion
-            overflow = 0;
-            Tcl_WideInt wideValue = PyLong_AsLongLongAndOverflow(pObj, &overflow);
-            if (!overflow) {
-                return Tcl_NewWideIntObj(wideValue);
-            }
-            // still not big enough just use strings
-            // (both python and tcl have bignum support)
-            pStrObj = PyNumber_ToBase(pObj, 10);
+// Dictionary values are wrappers for to=dict, strings for Tcl -kwlist.
+static PyObject *
+tcl_list_to_python(Tcl_Interp *interp, Tcl_Obj *input, PyObject *type, int stringValues)
+{
+    Tcl_Obj **items;
+    Tcl_Size count;
+    if (Tcl_ListObjGetElements(interp, input, &count, &items) != TCL_OK) {
+        tcl_error(interp, PyExc_TypeError);
+        return NULL;
+    }
+    int dict = type == (PyObject *)&PyDict_Type;
+    if (dict && count % 2 != 0) {
+        PyErr_SetString(PyExc_TypeError, "list doesn't have an even number of elements");
+        return NULL;
+    }
+
+    PyObject *result;
+    if (dict)
+        result = PyDict_New();
+    else if (type == (PyObject *)&PySet_Type)
+        result = PySet_New(NULL);
+    else if (type == (PyObject *)&PyTuple_Type)
+        result = PyTuple_New(count);
+    else
+        result = PyList_New(count);
+    if (result == NULL)
+        return NULL;
+
+    for (Tcl_Size i = 0; i < count; i++) {
+        PyObject *item = tcl_string(interp, items[i]);
+        if (item == NULL)
+            goto fail;
+        if (dict) {
+            Tcl_Obj *obj = items[++i];
+            PyObject *value = stringValues ? tcl_string(interp, obj) : TohilTclObj_FromTclObj(interp, obj);
+            int rc = value ? PyDict_SetItem(result, item, value) : -1;
+            Py_XDECREF(value);
+            Py_DECREF(item);
+            if (rc < 0)
+                goto fail;
+        } else if (PySet_Check(result)) {
+            int rc = PySet_Add(result, item);
+            Py_DECREF(item);
+            if (rc < 0)
+                goto fail;
+        } else if (PyTuple_Check(result)) {
+            PyTuple_SET_ITEM(result, i, item);
         } else {
-            // it's not int, it better be float or complex
-            if (PyFloat_Check(pObj)) {
-                // it's float, effeciently get it from python
-                // to tcl
-                double doubleValue = PyFloat_AsDouble(pObj);
-                if (doubleValue == 1.0 && PyErr_Occurred()) {
-                    return NULL;
-                }
-                return Tcl_NewDoubleObj(doubleValue);
+            PyList_SET_ITEM(result, i, item);
+        }
+    }
+    return result;
+fail:
+    Py_DECREF(result);
+    return NULL;
+}
+
+static Tcl_Obj *pyObjToTcl(Tcl_Interp *, PyObject *);
+
+static Tcl_Obj *
+python_container(Tcl_Interp *interp, PyObject *input, int mapping)
+{
+    if (Py_EnterRecursiveCall(" while converting a container to Tcl"))
+        return NULL;
+    PyObject *items = mapping ? PyMapping_Items(input) : NULL;
+    PyObject *iter = mapping && !items ? NULL : PyObject_GetIter(mapping ? items : input);
+    Py_XDECREF(items);
+    Tcl_Obj *result = NULL;
+    if (!iter)
+        goto done;
+    result = retain_obj(mapping ? Tcl_NewDictObj() : Tcl_NewListObj(0, NULL));
+    PyObject *item;
+    while ((item = PyIter_Next(iter)) != NULL) {
+        Tcl_Obj *key = NULL, *value = NULL;
+        if (mapping) {
+            if (!PyTuple_Check(item) || PyTuple_GET_SIZE(item) != 2) {
+                PyErr_SetString(PyExc_TypeError, "expected mapping items to be key/value pairs");
+            } else {
+                key = pyObjToTcl(interp, PyTuple_GET_ITEM(item, 0));
+                if (key)
+                    value = pyObjToTcl(interp, PyTuple_GET_ITEM(item, 1));
             }
-            // it has to be complex type at this point, punt to string
-            assert(PyComplex_Check(pObj));
-            pStrObj = PyObject_Str(pObj);
+        } else {
+            value = pyObjToTcl(interp, item);
         }
-
-        // still here?  it's either wider than a long long, or
-        // complex, send it to tcl as a string
-        if (pStrObj == NULL)
-            return NULL;
-        pBytesObj = PyUnicode_AsUTF8String(pStrObj);
-        Py_DECREF(pStrObj);
-        if (pBytesObj == NULL)
-            return NULL;
-        if (tohil_UTF8ToTcl(interp, PyBytes_AS_STRING(pBytesObj), PyBytes_GET_SIZE(pBytesObj), &utf8string, &utf8len) != TCL_OK) {
-            Py_DECREF(pBytesObj);
-            return NULL;
+        Py_DECREF(item);
+        if (!value) {
+            release_obj(key);
+            goto fail;
         }
-        tObj = Tcl_NewStringObj(utf8string, utf8len);
-        ckfree(utf8string);
-        Py_DECREF(pBytesObj);
-    } else if (PySequence_Check(pObj)) {
-        tObj = Tcl_NewListObj(0, NULL);
-        len = PySequence_Length(pObj);
-        if (len == -1)
-            return NULL;
-
-        for (i = 0; i < len; i++) {
-            pVal = PySequence_GetItem(pObj, i);
-            if (pVal == NULL)
-                return NULL;
-            tVal = _pyObjToTcl(interp, pVal);
-            Py_DECREF(pVal);
-            if (tVal == NULL)
-                return NULL;
-            Tcl_ListObjAppendElement(interp, tObj, tVal);
+        int rc = mapping ? Tcl_DictObjPut(interp, result, key, value)
+                         : Tcl_ListObjAppendElement(interp, result, value);
+        release_obj(key);
+        release_obj(value);
+        if (rc != TCL_OK) {
+            tcl_error(interp, PyExc_ValueError);
+            goto fail;
         }
-    } else if (PySet_Check(pObj)) {
-        // NB heavily cribbed from the above
-        // might be useful for other stuff besides sets, if it works
-        PyObject *it = PyObject_GetIter(pObj);
-        if (it == NULL)
-            return NULL;
-        tObj = Tcl_NewListObj(0, NULL);
-        while ((pVal = PyIter_Next(it)) != NULL) {
-            if (pVal == NULL)
-                return NULL;
-            tVal = _pyObjToTcl(interp, pVal);
-            Py_DECREF(pVal);
-            if (tVal == NULL)
-                return NULL;
-            Tcl_ListObjAppendElement(interp, tObj, tVal);
-        }
-    } else if (PyMapping_Check(pObj)) {
-        tObj = Tcl_NewDictObj();
-        len = PyMapping_Length(pObj);
-        if (len == -1)
-            return NULL;
-        pItems = PyMapping_Items(pObj);
-        if (pItems == NULL)
-            return NULL;
-#define ONERR(VAR)         \
-    if (VAR == NULL) {     \
-        Py_DECREF(pItems); \
-        return NULL;       \
     }
-        for (i = 0; i < len; i++) {
-            pItem = PySequence_GetItem(pItems, i);
-            ONERR(pItem)
-            pKey = PySequence_GetItem(pItem, 0);
-            ONERR(pKey)
-            pVal = PySequence_GetItem(pItem, 1);
-            ONERR(pVal)
-            tKey = _pyObjToTcl(interp, pKey);
-            Py_DECREF(pKey);
-            ONERR(tKey);
-            tVal = _pyObjToTcl(interp, pVal);
-            Py_DECREF(pVal);
-            ONERR(tVal);
-            Tcl_DictObjPut(interp, tObj, tKey, tVal);
-        }
-#undef ONERR
-        Py_DECREF(pItems);
-        /* Broke out of loop because of error */
-        if (i != len) {
-            Py_XDECREF(pItem);
-            return NULL;
-        }
-    } else {
-        /* Get python string representation of other objects */
-        pStrObj = PyObject_Str(pObj);
-        if (pStrObj == NULL)
-            return NULL;
-        pBytesObj = PyUnicode_AsUTF8String(pStrObj);
-        Py_DECREF(pStrObj);
-        if (pBytesObj == NULL)
-            return NULL;
-        if (tohil_UTF8ToTcl(interp, PyBytes_AS_STRING(pBytesObj), PyBytes_GET_SIZE(pBytesObj), &utf8string, &utf8len) != TCL_OK) {
-            Py_DECREF(pBytesObj);
-            return NULL;
-        }
-        tObj = Tcl_NewStringObj(utf8string, utf8len);
-        ckfree(utf8string);
-        Py_DECREF(pBytesObj);
-    }
-
-    return tObj;
+    if (!PyErr_Occurred())
+        goto done;
+fail:
+    release_obj(result);
+    result = NULL;
+done:
+    Py_XDECREF(iter);
+    Py_LeaveRecursiveCall();
+    return result;
 }
 
 static Tcl_Obj *
-pyObjToTcl(Tcl_Interp *interp, PyObject *pObj)
+pyObjToTcl(Tcl_Interp *interp, PyObject *value)
 {
-    Tcl_Obj *ret = _pyObjToTcl(interp, pObj);
-    // NB tcl is not prepared to accept null pointers to set interpreter results
-    // and probably even variables and stuff yet pyObjToTcl can return them.
-    // here we look to detect if it does.  later we might choose to cause an
-    // error return or some kind, or, if necessary, do checks
-    // everywhere in the code that currently assumes pyObjToTcl can't fail
-    assert(ret != NULL);
-    if (ret == NULL)
-        abort();
-    return ret;
+    if (value == Py_None)
+        return retain_obj(Tcl_NewObj());
+    if (PyBool_Check(value))
+        return retain_obj(Tcl_NewBooleanObj(value == Py_True));
+    if (PyUnicode_Check(value))
+        return python_string(interp, value);
+    if (PyBytes_Check(value)) {
+        Py_ssize_t n = PyBytes_GET_SIZE(value);
+        if (n > TCL_SIZE_MAX) {
+            PyErr_SetString(PyExc_OverflowError, "byte array exceeds Tcl size limit");
+            return NULL;
+        }
+        return retain_obj(Tcl_NewByteArrayObj((const unsigned char *)PyBytes_AS_STRING(value), (Tcl_Size)n));
+    }
+    if (PyLong_Check(value)) {
+        int overflow = 0;
+        long long number = PyLong_AsLongLongAndOverflow(value, &overflow);
+        if (PyErr_Occurred())
+            return NULL;
+        if (!overflow)
+            return retain_obj(Tcl_NewWideIntObj(number));
+        // Keep the exact decimal representation of Python bignums.
+    } else if (PyFloat_Check(value)) {
+        return retain_obj(Tcl_NewDoubleObj(PyFloat_AS_DOUBLE(value)));
+    } else {
+        PyTypeObject **types = Tcl_GetAssocData(interp, TOHIL_ASSOC_TYPES, NULL);
+        if (types && (PyObject_TypeCheck(value, types[0]) || PyObject_TypeCheck(value, types[1]))) {
+            TohilTclObj *wrapper = (TohilTclObj *)value;
+            return retain_obj(TohilTclObj_objptr(wrapper));
+        }
+        if (PyDict_Check(value))
+            return python_container(interp, value, 1);
+        if (PyMapping_Check(value) && !PyList_Check(value) && !PyTuple_Check(value)) {
+            PyObject *keys = PyObject_GetAttrString(value, "keys");
+            if (keys) {
+                Py_DECREF(keys);
+                return python_container(interp, value, 1);
+            }
+            if (!PyErr_ExceptionMatches(PyExc_AttributeError))
+                return NULL;
+            PyErr_Clear();
+        }
+        if (PySequence_Check(value) || PyAnySet_Check(value))
+            return python_container(interp, value, 0);
+    }
+    PyObject *str = PyLong_Check(value) ? PyNumber_ToBase(value, 10) : PyObject_Str(value);
+    if (!str)
+        return NULL;
+    Tcl_Obj *obj = python_string(interp, str);
+    Py_DECREF(str);
+    return obj;
+}
+
+static PyObject *
+convert_python_value(Tcl_Interp *interp, PyObject *input, PyObject *to)
+{
+    Tcl_Obj *obj = pyObjToTcl(interp, input);
+    if (!obj)
+        return NULL;
+    PyObject *result = tohil_python_return(interp, TCL_OK, to, obj);
+    release_obj(obj);
+    return result;
+}
+
+static int
+set_python_result(Tcl_Interp *interp, PyObject *value)
+{
+    Tcl_Obj *result = pyObjToTcl(interp, value);
+    if (!result)
+        return TCL_ERROR;
+    Tcl_SetObjResult(interp, result);
+    release_obj(result);
+    return TCL_OK;
 }
 
 //
@@ -788,99 +569,62 @@ Tohil_ReturnTclError(Tcl_Interp *interp, PyThreadState *prior, char *string)
     return tohil_tcl_return(interp, prior, TCL_ERROR);
 }
 
-//
-// Tohil_ReturnStartupExceptionToTcl - return a python exception to tcl as a tcl error
-//   when tohil isn't up far enough to do a thorough job of it
-//
+// This is the last Python error boundary. Formatting can itself fail,
+// so use a plain Tcl fallback and never recurse into the handler.
 static int
-Tohil_ReturnStartupExceptionToTcl(Tcl_Interp *interp, PyThreadState *prior, char *description)
+return_python_error(Tcl_Interp *interp, PyThreadState *prior, const char *description, int startup)
 {
-    // Shouldn't call this function unless Python has excepted
-    if (PyErr_Occurred() == NULL) {
-        return Tohil_ReturnTclError(interp, prior, "bug in tohil - Tohil_ReturnStartupExceptionToTcl called without a python error having occurred");
+    PyObject *type = NULL, *value = NULL, *trace = NULL;
+    PyObject *handler = NULL, *details = NULL, *message = NULL;
+    Tcl_Obj *code = NULL, *info = NULL, *text = NULL;
+
+    PyErr_Fetch(&type, &value, &trace);
+    if (type != NULL) {
+        PyErr_NormalizeException(&type, &value, &trace);
+        if (value)
+            message = PyObject_Str(value);
+        if (message)
+            text = python_string(interp, message);
     }
+    if (text && !startup) {
+        PyObject *module = PyImport_AddModule("tohil"); // borrowed
+        if (module)
+            handler = PyObject_GetAttrString(module, "handle_exception");
+        if (handler)
+            details = PyObject_CallFunctionObjArgs(handler, type, value, trace ? trace : Py_None, NULL);
+        if (details && PyTuple_Check(details) && PyTuple_GET_SIZE(details) == 2) {
+            code = pyObjToTcl(interp, PyTuple_GET_ITEM(details, 0));
+            if (code)
+                info = pyObjToTcl(interp, PyTuple_GET_ITEM(details, 1));
+        }
+    }
+    Py_XDECREF(details);
+    Py_XDECREF(handler);
+    Py_XDECREF(message);
+    Py_XDECREF(trace);
+    Py_XDECREF(value);
+    Py_XDECREF(type);
+    PyErr_Clear();
 
-    // break out the exception
-    PyObject *pType = NULL, *pVal = NULL, *pTrace = NULL;
-
-    PyErr_Fetch(&pType, &pVal, &pTrace); // clears exception
-    PyErr_NormalizeException(&pType, &pVal, &pTrace);
-    // NB pType contains the exception type; might want to do something with that
-
-    // set tcl interpreter result to the error message
-    Tcl_SetObjResult(interp, pyObjToTcl(interp, pVal));
-
-    // add the description to tcl's error info
+    Tcl_SetObjResult(interp, text ? text : Tcl_NewStringObj("Python exception (unable to format)", -1));
     Tcl_AddErrorInfo(interp, " (");
     Tcl_AddErrorInfo(interp, description);
     Tcl_AddErrorInfo(interp, ")");
-
-    return tohil_tcl_return(interp, prior, TCL_ERROR);
+    if (code)
+        Tcl_SetObjErrorCode(interp, code);
+    if (info)
+        Tcl_AppendObjToErrorInfo(interp, info);
+    release_obj(code);
+    release_obj(info);
+    release_obj(text);
+    tohil_restore_subinterp(prior);
+    return TCL_ERROR;
 }
 
-//
-// Tohil_ReturnExceptionToTcl - return a python exception to tcl as a tcl error
-//
 static int
 Tohil_ReturnExceptionToTcl(Tcl_Interp *interp, PyThreadState *prior, char *description)
 {
-    // Shouldn't call this function unless Python has excepted
-    if (PyErr_Occurred() == NULL) {
-        return Tohil_ReturnTclError(interp, prior, "bug in tohil - Tohil_ReturnExceptionToTcl called without a python error having occurred");
-    }
-
-    // break out the exception
-    PyObject *pType = NULL, *pVal = NULL, *pTrace = NULL;
-
-    PyErr_Fetch(&pType, &pVal, &pTrace); /* Clears exception */
-    PyErr_NormalizeException(&pType, &pVal, &pTrace);
-    // PyObject_Print(pType, stdout, 0);
-    // PyObject_Print(pVal, stdout, 0);
-
-    // set tcl interpreter result
-    Tcl_SetObjResult(interp, pyObjToTcl(interp, pVal));
-
-    Tcl_AddErrorInfo(interp, " (");
-    Tcl_AddErrorInfo(interp, description);
-    Tcl_AddErrorInfo(interp, ")");
-
-    // find tohil.handle_exception python function
-    PyObject *m = PyImport_AddModule("tohil");
-    PyObject *handle_exception = PyObject_GetAttrString(m, "handle_exception");
-    if (handle_exception == NULL || !PyCallable_Check(handle_exception)) {
-        Py_XDECREF(handle_exception);
-        // Be sure to clear any error that might have been set by us trying to
-        // dig out handle_exception(). Tohil_ReturnTclError will recurse otherwise.
-        PyErr_Clear();
-        return Tohil_ReturnTclError(interp, prior, "unable to find tohil.handle_exception function in python interpreter");
-    }
-
-    // invoke python tohil.handle_exception(type, val, tracebackObject)
-    // it returns a tuple consisting of the error code and error info (traceback)
-    PyObject *pExceptionResult = PyObject_CallFunctionObjArgs(handle_exception, pType, pVal, pTrace, NULL);
-
-    // call tohil python exception handler function
-    // return to me a tuple containing the error string, error code, and traceback
-    if (pExceptionResult == NULL) {
-        // NB debug break out the exception
-        PyObject *pType = NULL, *pVal = NULL, *pTrace = NULL;
-        PyErr_Fetch(&pType, &pVal, &pTrace); /* Clears exception */
-        PyErr_NormalizeException(&pType, &pVal, &pTrace);
-        // PyObject_Print(pType, stdout, 0);
-        // PyObject_Print(pVal, stdout, 0);
-        return Tohil_ReturnTclError(interp, prior, "some problem running the tohil python exception handler");
-    }
-
-    if (!PyTuple_Check(pExceptionResult) || PyTuple_GET_SIZE(pExceptionResult) != 2) {
-        return Tohil_ReturnTclError(interp, prior,
-                                    "malfunction in tohil python exception handler, did not return tuple or tuple did not contain 2 elements");
-    }
-
-    Tcl_SetObjErrorCode(interp, pyObjToTcl(interp, PyTuple_GET_ITEM(pExceptionResult, 0)));
-    Tcl_AppendObjToErrorInfo(interp, pyObjToTcl(interp, PyTuple_GET_ITEM(pExceptionResult, 1)));
-    Py_DECREF(pExceptionResult);
-    tohil_restore_subinterp(prior);
-    return TCL_ERROR;
+    return return_python_error(interp, prior, description, 0);
 }
 
 //
@@ -906,19 +650,11 @@ tohil_delete_subinterp(ClientData clientData, Tcl_Interp *interp)
     // printf("tohil_delete_subinterp: tcl interp %p, parent python interp %p, subinterp %p\n", interp, pyterps->parent, pyterps->child);
     assert(pyterps->parent != NULL);
 
-    if (pyterps->parent == pyterps->child) {
-        // printf("tohil_delete_subinterp: main python interpreter, not deleting\n");
-        return;
+    if (pyterps->parent != pyterps->child) {
+        PyThreadState *prior = PyThreadState_Swap(pyterps->child);
+        Py_EndInterpreter(pyterps->child);
+        PyThreadState_Swap(prior == pyterps->child ? pyterps->parent : prior);
     }
-
-    // printf("tcl interpreter %p being deleted, deleting subinterp %p, switching python threadstate to %p\n", interp, pyterps->child, pyterps->parent);
-    // the python subinterp being deleted has to be the current threadstate
-    PyThreadState_Swap(pyterps->child);
-    Py_EndInterpreter(pyterps->child);
-
-    // now switch back to the parent interpreter's thread state
-    PyThreadState_Swap(pyterps->parent);
-
     ckfree(pyterps);
 }
 
@@ -1007,6 +743,8 @@ tohil_setup_subinterp(Tcl_Interp *interp, enum SubinterpType subtype)
         // doesn't have a python subinterper attached to it,
         // we create a subinterpreter
         child = Py_NewInterpreter();
+        if (child == NULL)
+            return NULL;
         // printf("tohil_setup_subinterp: interp %p, TclChild, set child to new python interpreter %p\n", interp, child);
         tohil_associate_subinterp(interp, parent, child);
         break;
@@ -1023,161 +761,93 @@ TohilCall_Cmd(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *cons
 {
     PyThreadState *prior = tohil_swap_subinterp(interp);
 
-    if (objc < 2) {
-    wrongargs:
-        Tcl_WrongNumArgs(interp, 1, objv, "?-kwlist list? ?-nonevalue word? func ?arg ...?");
-        return tohil_tcl_return(interp, prior, TCL_ERROR);
-    }
+    PyObject *kwargs = NULL, *fn = NULL, *args = NULL, *result = NULL;
+    Tcl_Obj *sentinel = NULL;
+    int pos = 1, status = TCL_ERROR;
+    char *description = "error in python object call";
 
-    PyObject *kwObj = NULL;
-    Tcl_DString objandfn_ds;
-    const char *objandfn = tohil_TclObjToUTF8DString(interp, objv[1], &objandfn_ds);
-    Tcl_DString nonevalue_ds;
-    const char *nonevalue = NULL;
-    int objStart = 2;
-
-    while (objandfn[0] == '-') {
-        if (STREQU(objandfn, "-kwlist")) {
-            if (objc < 2 + objStart)
+    while (pos < objc) {
+        const char *option = Tcl_GetString(objv[pos]);
+        if (STREQU(option, "-kwlist")) {
+            if (pos + 2 >= objc || kwargs)
                 goto wrongargs;
-            kwObj = tclListObjToPyDictObject(interp, objv[objStart]);
-            Tcl_DStringFree(&objandfn_ds);
-            objandfn = tohil_TclObjToUTF8DString(interp, objv[objStart + 1], &objandfn_ds);
-            objStart += 2;
-            if (kwObj == NULL) {
-                return tohil_tcl_return(interp, prior, TCL_ERROR);
-            }
-            continue;
-        }
-        if (STREQU(objandfn, "-nonevalue")) {
-            if (objc < 2 + objStart || nonevalue)
+            kwargs = tcl_list_to_python(interp, objv[pos + 1], (PyObject *)&PyDict_Type, 1);
+            if (!kwargs)
+                goto done;
+        } else if (STREQU(option, "-nonevalue")) {
+            if (pos + 2 >= objc || sentinel)
                 goto wrongargs;
-            nonevalue = tohil_TclObjToUTF8DString(interp, objv[objStart], &nonevalue_ds);
-            Tcl_DStringFree(&objandfn_ds);
-            objandfn = tohil_TclObjToUTF8DString(interp, objv[objStart + 1], &objandfn_ds);
-            objStart += 2;
-            continue;
-        }
-        break;
-    }
-
-    /* Borrowed ref, do not decrement */
-    PyObject *pMainModule = PyImport_AddModule("__main__");
-    if (pMainModule == NULL) {
-        Tcl_DStringFree(&objandfn_ds);
-        if (nonevalue)
-            Tcl_DStringFree(&nonevalue_ds);
-        return Tohil_ReturnExceptionToTcl(interp, prior, "unable to add module __main__ to python interpreter");
-    }
-
-    /* So we don't have to special case the decref in the following loop */
-    Py_INCREF(pMainModule);
-    PyObject *pObjParent = NULL;
-    PyObject *pObj = pMainModule;
-    PyObject *pObjStr = NULL;
-    char *dot = index(objandfn, '.');
-    while (dot != NULL) {
-        pObjParent = pObj;
-
-        pObjStr = PyUnicode_FromStringAndSize(objandfn, dot - objandfn);
-        if (pObjStr == NULL) {
-            Py_DECREF(pObjParent);
-            Tcl_DStringFree(&objandfn_ds);
-            if (nonevalue)
-                Tcl_DStringFree(&nonevalue_ds);
-            return Tohil_ReturnExceptionToTcl(interp, prior, "failed unicode translation of call function in python interpreter");
-        }
-
-        pObj = PyObject_GetAttr(pObjParent, pObjStr);
-        Py_DECREF(pObjStr);
-        Py_DECREF(pObjParent);
-        if (pObj == NULL) {
-            Tcl_DStringFree(&objandfn_ds);
-            if (nonevalue)
-                Tcl_DStringFree(&nonevalue_ds);
-            return Tohil_ReturnExceptionToTcl(interp, prior, "failed to find dotted attribute in python interpreter");
-        }
-
-        objandfn = dot + 1;
-        dot = index(objandfn, '.');
-    }
-
-    PyObject *pFn = PyObject_GetAttrString(pObj, objandfn);
-
-
-    // if we didn't find anything and we weren't invoked with dotted notation,
-    // check builtins
-    if (pFn == NULL && pObjParent == NULL) {
-        // (PyObject_GetAttrString raised an exception above if pFn is null)
-        PyErr_Clear();
-
-        PyObject *builtins = PyEval_GetBuiltins();
-        pFn = PyDict_GetItemString(builtins, objandfn);
-    }
-
-    Py_DECREF(pObj);
-
-    if (pFn == NULL) {
-#define CALL_ERROR_STRING_SIZE 256
-        char errorString[CALL_ERROR_STRING_SIZE];
-        snprintf(errorString, CALL_ERROR_STRING_SIZE, "name '%.200s' is not defined.", objandfn);
-        Tcl_DStringFree(&objandfn_ds);
-        if (nonevalue)
-            Tcl_DStringFree(&nonevalue_ds);
-        PyErr_SetString(PyExc_NameError, errorString);
-        return Tohil_ReturnExceptionToTcl(interp, prior, "failed to find object/function in python interpreter");
-    }
-    Tcl_DStringFree(&objandfn_ds);
-
-    if (!PyCallable_Check(pFn)) {
-        Py_DECREF(pFn);
-        return Tohil_ReturnExceptionToTcl(interp, prior, "function is not callable");
-    }
-
-    // if there are no positional arguments, we will
-    // call PyTuple_New with a 0 argument, producing
-    // a 0-length tuple.  while PyObject_Call's kwargs
-    // argument can be NULL, args must not; an empty
-    // tuple should be used.
-    int i;
-    PyObject *pArgs = PyTuple_New(objc - objStart);
-    PyObject *curarg = NULL;
-    for (i = objStart; i < objc; i++) {
-        if (tohil_TclObjIsNoneSentinel(objv[i], nonevalue)) {
-            curarg = Py_None;
+            sentinel = objv[pos + 1];
         } else {
-            Tcl_DString ds;
-            curarg = PyUnicode_FromString(tohil_TclObjToUTF8DString(interp, objv[i], &ds));
-            Tcl_DStringFree(&ds);
+            break;
         }
-        if (curarg == NULL) {
-            Py_DECREF(pArgs);
-            Py_DECREF(pFn);
-            return Tohil_ReturnExceptionToTcl(interp, prior, "unicode string conversion failed");
+        pos += 2;
+    }
+    if (pos >= objc)
+        goto wrongargs;
+
+    PyObject *name = tcl_string(interp, objv[pos++]);
+    if (!name)
+        goto done;
+    PyObject *dot = PyUnicode_FromString(".");
+    PyObject *parts = dot ? PyUnicode_Split(name, dot, -1) : NULL;
+    Py_XDECREF(dot);
+    Py_DECREF(name);
+    if (!parts)
+        goto done;
+    fn = PyImport_AddModule("__main__");
+    Py_XINCREF(fn);
+    for (Py_ssize_t i = 0; fn && i < PyList_GET_SIZE(parts); i++) {
+        PyObject *part = PyList_GET_ITEM(parts, i);
+        PyObject *next = PyObject_GetAttr(fn, part);
+        Py_DECREF(fn);
+        fn = next;
+        if (!fn && PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            if (PyList_GET_SIZE(parts) == 1) {
+                fn = PyDict_GetItemWithError(PyEval_GetBuiltins(), part);
+                Py_XINCREF(fn);
+            }
+            if (!fn && !PyErr_Occurred())
+                PyErr_Format(PyExc_NameError, "name '%U' is not defined.", part);
         }
-        /* Steals a reference */
-        PyTuple_SET_ITEM(pArgs, i - objStart, curarg);
     }
-    if (nonevalue)
-        Tcl_DStringFree(&nonevalue_ds);
+    Py_DECREF(parts);
+    if (!fn)
+        goto done;
 
-    PyObject *pRet = PyObject_Call(pFn, pArgs, kwObj);
-    Py_DECREF(pFn);
-    Py_DECREF(pArgs);
-    if (kwObj != NULL)
-        Py_DECREF(kwObj);
-    if (pRet == NULL) {
-        return Tohil_ReturnExceptionToTcl(interp, prior, "error in python object call");
+    args = PyTuple_New(objc - pos);
+    if (!args)
+        goto done;
+    for (int i = pos; i < objc; i++) {
+        PyObject *arg;
+        if (tohil_TclObjIsNoneSentinel(objv[i], sentinel ? Tcl_GetString(sentinel) : NULL)) {
+            arg = Py_None;
+            Py_INCREF(arg);
+        } else {
+            arg = tcl_string(interp, objv[i]);
+            if (!arg)
+                goto done;
+        }
+        PyTuple_SET_ITEM(args, i - pos, arg);
     }
-
-    Tcl_Obj *tRet = pyObjToTcl(interp, pRet);
-    Py_DECREF(pRet);
-    if (tRet == NULL) {
-        return Tohil_ReturnExceptionToTcl(interp, prior, "error converting python object to tcl object");
+    result = PyObject_Call(fn, args, kwargs);
+    if (result != NULL) {
+        description = "error converting python object to tcl object";
+        status = set_python_result(interp, result);
     }
+    goto done;
 
-    Tcl_SetObjResult(interp, tRet);
-    return tohil_tcl_return(interp, prior, TCL_OK);
+wrongargs:
+    Tcl_WrongNumArgs(interp, 1, objv, "?-kwlist list? ?-nonevalue word? func ?arg ...?");
+done:
+    Py_XDECREF(result);
+    Py_XDECREF(args);
+    Py_XDECREF(fn);
+    Py_XDECREF(kwargs);
+    if (PyErr_Occurred())
+        return Tohil_ReturnExceptionToTcl(interp, prior, description);
+    return tohil_tcl_return(interp, prior, status);
 }
 
 //
@@ -1239,6 +909,10 @@ TohilExecEvalPython(int startSymbol, Tcl_Interp *interp, int objc, Tcl_Obj *cons
     }
     Tcl_DString ds;
     char *cmd = tohil_TclObjToUTF8DString(interp, objv[1], &ds);
+    if (memchr(cmd, 0, Tcl_DStringLength(&ds))) {
+        Tcl_DStringFree(&ds);
+        return Tohil_ReturnTclError(interp, prior, "Python source contains a null byte");
+    }
     if (startSymbol == Py_file_input) {
         if (tohil_UndentPython(interp, cmd) == TCL_ERROR) {
             Tcl_DStringFree(&ds);
@@ -1248,17 +922,17 @@ TohilExecEvalPython(int startSymbol, Tcl_Interp *interp, int objc, Tcl_Obj *cons
 
     // evaluate the command according to the start symbol
     PyObject *main_module = PyImport_AddModule("__main__");
-    PyObject *global_dict = PyModule_GetDict(main_module);
-    PyObject *pyobj = PyRun_StringFlags(cmd, startSymbol, global_dict, global_dict, 0);
+    PyObject *global_dict = main_module ? PyModule_GetDict(main_module) : NULL;
+    PyObject *pyobj = global_dict ? PyRun_StringFlags(cmd, startSymbol, global_dict, global_dict, 0) : NULL;
     Tcl_DStringFree(&ds);
 
     if (pyobj == NULL) {
         return Tohil_ReturnExceptionToTcl(interp, prior, "while evaluating python code");
     }
 
-    Tcl_SetObjResult(interp, pyObjToTcl(interp, pyobj));
-    Py_XDECREF(pyobj);
-    return tohil_tcl_return(interp, prior, TCL_OK);
+    int status = set_python_result(interp, pyobj);
+    Py_DECREF(pyobj);
+    return tohil_tcl_return(interp, prior, status);
 }
 
 // evaluate using the Python grammar for isolated expressions
@@ -1323,6 +997,7 @@ TohilTclObj_FromTclObj(Tcl_Interp *interp, Tcl_Obj *obj)
     TohilTclObj *self = (TohilTclObj *)TohilTclObjType.tp_alloc(&TohilTclObjType, 0);
     if (self != NULL) {
         self->interp = interp;
+        self->owner = interp_owner(interp);
         self->tclobj = obj;
         self->to = NULL;
         self->tclvar = NULL;
@@ -1346,8 +1021,8 @@ tohil_dict_dump(PyObject *pt)
 static int
 tohil_check_toType(PyObject *toType)
 {
-    if (!PyType_Check(toType) && !PyCallable_Check(toType)) {
-        PyErr_SetString(PyExc_TypeError, "to type is not a valid python data type or callble function");
+    if (!toType || !PyCallable_Check(toType)) {
+        PyErr_SetString(PyExc_TypeError, "to must be a type or callable");
         return 0;
     }
     return 1;
@@ -1365,9 +1040,9 @@ TohilTclObj_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
 {
     PyObject *pDefault = NULL;
     PyObject *toType = NULL;
-    char *tVar = NULL;
+    PyObject *tVar = NULL;
     static char *kwlist[] = {"default", "to", "var", NULL};
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|O$Os", kwlist, &pDefault, &toType, &tVar)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|O$OO", kwlist, &pDefault, &toType, &tVar)) {
         return NULL;
     }
 
@@ -1380,68 +1055,71 @@ TohilTclObj_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
 
     // grab pointer to tcl interp
     PyObject *main_module = PyImport_AddModule("__main__");
-    PyObject *pCap = PyObject_GetAttrString(main_module, TOHIL_TCL_INTERP_STASH_NAME);
-    assert(pCap != NULL);
-    Tcl_Interp *interp = PyCapsule_GetPointer(pCap, TCL_TCL_INTERP_CAPSULE_NAME);
+    PyObject *cap = main_module ? PyObject_GetAttrString(main_module, TOHIL_TCL_INTERP_STASH_NAME) : NULL;
+    if (!cap)
+        return NULL;
+    Tcl_Interp *interp = PyCapsule_GetPointer(cap, TCL_TCL_INTERP_CAPSULE_NAME);
+    Py_DECREF(cap);
+    if (!interp)
+        return NULL;
 
     TohilTclObj *self = (TohilTclObj *)type->tp_alloc(type, 0);
-    if (self != NULL) {
-        self->interp = interp;
-        self->tclvar = NULL;
-        self->tclobj = NULL;
-
-        Tcl_Obj *newObj;
-        // it's from or empty if it gets to here but
-        // if they specified a var= then we don't
-        // want to clobber it
-
-        // if there's a var, connect to that
-        if (tVar != NULL) {
-            self->tclvar = Tcl_NewStringObj(tVar, -1);
-            Tcl_IncrRefCount(self->tclvar);
-
-            // if they specified a default and the var doesn't
-            // exist, stuff the var, but if it does exist,
-            // just leave it alone.
-            if (pDefault != NULL) {
-                if (Tcl_ObjGetVar2(self->interp, self->tclvar, NULL, 0) == NULL) {
-                    newObj = pyObjToTcl(self->interp, pDefault);
-                    TohilTclObj_stuff_var(self, newObj);
-                }
-            }
-        } else {
-            // there isn't a var, fill the tclobj
-            // if there's no source, make a new tclobj
-            if (pDefault == NULL) {
-                if (STREQU(type->tp_name, "tohil.tcldict")) {
-                    newObj = Tcl_NewDictObj();
-                } else {
-                    newObj = Tcl_NewObj();
-                }
-            } else {
-                // there's a source=, use that for the new tclobj
-                newObj = pyObjToTcl(self->interp, pDefault);
-            }
-            self->tclobj = newObj;
-            Tcl_IncrRefCount(self->tclobj);
+    if (!self)
+        return NULL;
+    self->interp = interp;
+    self->owner = interp_owner(interp);
+    if (tVar) {
+        self->tclvar = variable_name(interp, tVar);
+        if (!self->tclvar)
+            goto fail;
+        if (pDefault && !Tcl_ObjGetVar2(interp, self->tclvar, NULL, 0)) {
+            Tcl_Obj *obj = pyObjToTcl(interp, pDefault);
+            if (!obj)
+                goto fail;
+            int rc = TohilTclObj_stuff_var(self, obj);
+            release_obj(obj);
+            if (rc < 0)
+                goto fail;
         }
-        self->to = toType;
-        Py_XINCREF(toType);
+    } else {
+        if (pDefault)
+            self->tclobj = pyObjToTcl(interp, pDefault);
+        else
+            self->tclobj = retain_obj(PyType_IsSubtype(type, &TohilTclDictType) ? Tcl_NewDictObj() : Tcl_NewObj());
+        if (!self->tclobj)
+            goto fail;
     }
+    Py_XINCREF(toType);
+    self->to = toType;
     return (PyObject *)self;
+fail:
+    Py_DECREF(self);
+    return NULL;
 }
 
-//
-// deallocate function for python tclobj type
-//
+static int
+TohilTclObj_traverse(TohilTclObj *self, visitproc visit, void *arg)
+{
+    Py_VISIT(self->to);
+    Py_VISIT(self->owner);
+    return 0;
+}
+
+static int
+TohilTclObj_clear_refs(TohilTclObj *self)
+{
+    Py_CLEAR(self->to);
+    return 0;
+}
+
 static void
 TohilTclObj_dealloc(TohilTclObj *self)
 {
-    if (self->tclobj != NULL)
-        Tcl_DecrRefCount(self->tclobj);
-    if (self->tclvar != NULL)
-        Tcl_DecrRefCount(self->tclvar);
-    Py_XDECREF(self->to);
+    PyObject_GC_UnTrack(self);
+    TohilTclObj_clear_refs(self);
+    release_obj(self->tclobj);
+    release_obj(self->tclvar);
+    Py_XDECREF(self->owner);
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
@@ -1468,46 +1146,8 @@ TohilTclObj_objptr(TohilTclObj *self)
 
     Tcl_Obj *obj = Tcl_ObjGetVar2(self->interp, self->tclvar, NULL, TCL_LEAVE_ERR_MSG);
     if (obj == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
+        tcl_error(self->interp, PyExc_RuntimeError);
         return NULL;
-    }
-    return obj;
-}
-
-// get the tclobj pointer of a tohil tclobj object, regardless of
-// whether it's directly got a tclobj (normal) or tied to a tcl
-// variable (tclvar).  but in this case, we want to write, so if
-// the object is shared, duplicate it first so the one we end up
-// using is not shared.
-//
-// wherever this function is called, there should be a corresponding
-// call to TohilTclObj_possibly_stuff_var(TohilTclObj *self, Tcl_Obj *obj)
-//
-static Tcl_Obj *
-TohilTclObj_objptr_for_write(TohilTclObj *self)
-{
-    // if there's a direct tclobj pointer, duplicate it if it's
-    // shared and return the pointer
-    if (self->tclobj != NULL) {
-        assert(self->tclvar == NULL);
-        if (Tcl_IsShared(self->tclobj)) {
-            Tcl_DecrRefCount(self->tclobj);
-            self->tclobj = Tcl_DuplicateObj(self->tclobj);
-        }
-        return self->tclobj;
-    }
-
-    // there isn't a direct pointer, there's a tcl variable bound.
-    // get the object from the tcl variable.
-    Tcl_Obj *obj = Tcl_ObjGetVar2(self->interp, self->tclvar, NULL, TCL_LEAVE_ERR_MSG);
-    if (obj == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-    // duplicate the object if it's shared
-    if (Tcl_IsShared(obj)) {
-        Tcl_DecrRefCount(obj);
-        obj = Tcl_DuplicateObj(obj);
     }
     return obj;
 }
@@ -1515,227 +1155,108 @@ TohilTclObj_objptr_for_write(TohilTclObj *self)
 static int
 TohilTclObj_stuff_var(TohilTclObj *self, Tcl_Obj *obj)
 {
-    assert(self->tclobj == NULL);
-    Tcl_Obj *res = Tcl_ObjSetVar2(self->interp, self->tclvar, NULL, obj, TCL_LEAVE_ERR_MSG);
-    if (res == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
+    if (!Tcl_ObjSetVar2(self->interp, self->tclvar, NULL, obj, TCL_LEAVE_ERR_MSG)) {
+        tcl_error(self->interp, PyExc_RuntimeError);
         return -1;
     }
-    Tcl_IncrRefCount(res);
     return 0;
 }
 
-// given a tclobj and a pointer to a tcl-native object, if the
-// tclobj is bound to a tcl variable, store the obj in the tcl
-// variable, else do nothing, as the obj itself should be a
-// self->tclobj pointer
-static int
-TohilTclObj_possibly_stuff_var(TohilTclObj *self, Tcl_Obj *obj)
-{
-    if (self->tclobj != NULL)
-        return 0;
-
-    return TohilTclObj_stuff_var(self, obj);
-}
-
+// Borrow obj, including when it aliases the current value.
 static int
 TohilTclObj_stuff_objptr(TohilTclObj *self, Tcl_Obj *obj)
 {
-    if (self->tclobj != NULL) {
-        assert(self->tclobj->refCount > 0);
-        Tcl_DecrRefCount(self->tclobj);
-        self->tclobj = obj;
-        Tcl_IncrRefCount(self->tclobj);
-        return 0;
-    }
-
-    return TohilTclObj_stuff_var(self, obj);
+    if (self->tclvar)
+        return TohilTclObj_stuff_var(self, obj);
+    Tcl_Obj *old = self->tclobj;
+    self->tclobj = retain_obj(obj);
+    release_obj(old);
+    return 0;
 }
 
+// Stage every edit in a private copy so failed Tcl operations cannot
+// change the old value, including a variable watched by traces.
+// Pair each successful begin_write with exactly one finish_write.
 static Tcl_Obj *
-TohilTclObj_writable_objptr(TohilTclObj *self)
+begin_write(TohilTclObj *self)
 {
-    if (self->tclobj != NULL) {
-        // assert(self->tclobj->refCount > 0);
-        if (Tcl_IsShared(self->tclobj)) {
-            Tcl_DecrRefCount(self->tclobj);
-            self->tclobj = Tcl_DuplicateObj(self->tclobj);
-        }
-        return self->tclobj;
-    }
-
-    return Tcl_NewObj();
-
-#if 0
-    Tcl_Obj *obj = Tcl_ObjGetVar2(self->interp, self->tclvar, NULL, TCL_LEAVE_ERR_MSG);
-    if (obj == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-    if (Tcl_IsShared(obj)) {
-        Tcl_DecrRefCount(obj);
-        obj = Tcl_DuplicateObj(obj);
-        // NB obj returned by set var 2 can change due to traces
-        // this is probably no good; we need to set the var after
-        // not before we set a value into it
-        obj = Tcl_ObjSetVar2(self->interp, self->tclvar, NULL, obj, TCL_LEAVE_ERR_MSG);
-        if (obj == NULL) {
-            PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-            return NULL;
-        }
-    }
-    return obj;
-#endif
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    return obj ? retain_obj(Tcl_DuplicateObj(obj)) : NULL;
 }
 
-//
-// str() method for python tclobj type
-//
+static int
+finish_write(TohilTclObj *self, Tcl_Obj *obj, int status, PyObject *exception)
+{
+    int rc = 0;
+    int staged = obj != self->tclobj;
+    if (status != TCL_OK) {
+        if (!PyErr_Occurred())
+            tcl_error(self->interp, exception);
+        rc = -1;
+    } else if (staged) {
+        rc = TohilTclObj_stuff_objptr(self, obj);
+    }
+    if (staged)
+        release_obj(obj);
+    return rc;
+}
+
 static PyObject *
 TohilTclObj_str(TohilTclObj *self)
 {
-    Tcl_Size tclStringSize;
-    Tcl_Obj *tclobj = TohilTclObj_objptr(self);
-    if (tclobj == NULL)
-        return NULL;
-    char *tclString = Tcl_GetStringFromObj(tclobj, &tclStringSize);
-
-    int utf8len;
-    char *utf8string;
-    if (tohil_TclToUTF8(self->interp, tclString, tclStringSize, &utf8string, &utf8len) != TCL_OK) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-    PyObject *pObj = Py_BuildValue("s#", utf8string, utf8len);
-    ckfree(utf8string);
-    return pObj;
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    return obj ? tcl_string(self->interp, obj) : NULL;
 }
 
-//
-// repr() method for python tclobj type
-//
 static PyObject *
 TohilTclObj_repr(TohilTclObj *self)
 {
-    Tcl_DString ds;
-    Tcl_Obj *tclobj = TohilTclObj_objptr(self);
-    if (tclobj == NULL)
+    PyObject *value = TohilTclObj_str(self);
+    if (!value)
         return NULL;
-    char *utf8string = tohil_TclObjToUTF8DString(self->interp, tclobj, &ds);
-
-    PyObject *stringRep = PyUnicode_FromFormat("%s", utf8string);
-    // char *format = PyUnicode_GET_LENGTH(stringRep) > 100 ? "<%s: %.100R...>" : "<%s: %.100R>";
-    char *format = "<%s: %R>";
-    Tcl_DStringFree(&ds);
-    PyObject *repr = PyUnicode_FromFormat(format, Py_TYPE(self)->tp_name, stringRep);
-    Py_DECREF(stringRep);
+    PyObject *repr = PyUnicode_FromFormat("<%s: %R>", Py_TYPE(self)->tp_name, value);
+    Py_DECREF(value);
     return repr;
 }
 
-//
-// richcompare() method for python tclobj type
-//
 static PyObject *
 TohilTclObj_richcompare(TohilTclObj *self, PyObject *other, int op)
 {
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
+    Tcl_Obj *left = retain_obj(TohilTclObj_objptr(self));
+    if (!left)
         return NULL;
-    Tcl_Obj *otherobj = NULL;
-
-    // if you want equal and they point to the exact same object,
-    // we are donezo
-    if (op == Py_EQ && (TohilTclObj_Check(other) || TohilTclDict_Check(other))) {
-        otherobj = pyObjToTcl(self->interp, other);
-        if (selfobj == otherobj) {
-            Py_INCREF(Py_True);
-            return Py_True;
-        }
+    Tcl_Obj *right = pyObjToTcl(self->interp, other);
+    if (!right) {
+        release_obj(left);
+        return NULL;
     }
-
-    char *selfString = Tcl_GetString(selfobj);
-    char *otherString = NULL;
-    if (TohilTclObj_Check(other) || TohilTclDict_Check(other)) {
-        otherobj = TohilTclObj_objptr((TohilTclObj *)other);
-
-        if (otherobj == NULL)
-            return NULL;
-
-        otherString = Tcl_GetString(otherobj);
-    } else {
-        otherobj = pyObjToTcl(self->interp, other);
-        otherString = Tcl_GetString(otherobj);
-    }
-
-    int cmp = strcmp(selfString, otherString);
-    int res = 0;
-
-    switch (op) {
-    case Py_LT:
-        res = (cmp < 0);
-        break;
-
-    case Py_LE:
-        res = (cmp <= 0);
-        break;
-
-    case Py_EQ:
-        res = (cmp == 0);
-        break;
-
-    case Py_NE:
-        res = (cmp != 0);
-        break;
-
-    case Py_GT:
-        res = (cmp > 0);
-        break;
-
-    case Py_GE:
-        res = (cmp >= 0);
-        break;
-
-    default:
-        assert(0 == 1);
-    }
-    PyObject *p = (res ? Py_True : Py_False);
-    Py_INCREF(p);
-    return p;
+    Tcl_Size n, m;
+    const char *a = Tcl_GetStringFromObj(left, &n);
+    const char *b = Tcl_GetStringFromObj(right, &m);
+    int cmp = memcmp(a, b, n < m ? n : m);
+    if (!cmp)
+        cmp = (n > m) - (n < m);
+    release_obj(left);
+    release_obj(right);
+    Py_RETURN_RICHCOMPARE(cmp, 0, op);
 }
 
-//
-// tclobj.clear() - clear a tclobj or tcldict to an empty tcl object
-//
 static PyObject *
 TohilTclObj_clear(TohilTclObj *self, PyObject *Py_UNUSED(ignored))
 {
-    if (self->tclvar != NULL) {
-        Tcl_DecrRefCount(self->tclvar);
-        self->tclvar = NULL;
-    }
-
-    if (self->tclobj != NULL) {
-        Tcl_DecrRefCount(self->tclobj);
-    }
-
-    self->tclobj = Tcl_NewObj();
-    Py_XDECREF(self->to);
-    self->to = NULL;
-    Tcl_IncrRefCount(self->tclobj);
+    release_obj(self->tclvar);
+    self->tclvar = NULL;
+    release_obj(self->tclobj);
+    self->tclobj = retain_obj(Tcl_NewObj());
+    Py_CLEAR(self->to);
     Py_RETURN_NONE;
 }
 
-//
-// tclobj.as_dict()
-//
 static PyObject *
 TohilTclObj_as_dict(TohilTclObj *self, PyObject *Py_UNUSED(ignored))
 {
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
-        return NULL;
-    // return tclListObjToPyDictObject(self->interp, selfobj);
-    return tclListObjToPyDictTclObjects(self->interp, selfobj);
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    return obj ? tcl_list_to_python(self->interp, obj, (PyObject *)&PyDict_Type, 0) : NULL;
 }
 
 //
@@ -1752,278 +1273,181 @@ TohilTclObj_as_byte_array(TohilTclObj *self, PyObject *Py_UNUSED(ignored))
     return PyByteArray_FromStringAndSize((const char *)byteArray, size);
 }
 
-static void
-TohilTclObj_dup_if_shared(TohilTclObj *self)
+static int
+replace_value(TohilTclObj *self, PyObject *value)
 {
-    if (!Tcl_IsShared(self->tclobj)) {
-        return;
-    }
-
-    // decrement the old object.  It's safe because refcount
-    // must be 2 or more.  then duplicate and increment
-    // the new, duplicated object's 0 refcount to 1
-    Tcl_DecrRefCount(self->tclobj);
-    self->tclobj = Tcl_DuplicateObj(self->tclobj);
-    Tcl_IncrRefCount(self->tclobj);
+    Tcl_Obj *obj = pyObjToTcl(self->interp, value);
+    if (!obj)
+        return -1;
+    int rc = TohilTclObj_stuff_objptr(self, obj);
+    release_obj(obj);
+    return rc;
 }
 
-//
-// tclobj.incr() - increment a python tclobj object
-//
+static PyObject *
+integer_value(Tcl_Interp *interp, Tcl_Obj *obj)
+{
+    Tcl_WideInt wide;
+    // Tcl can accept an unsigned magnitude and wrap it into a signed
+    // wide integer. Preserve large decimal integers before narrowing.
+    Tcl_Size length;
+    const char *s = Tcl_GetStringFromObj(obj, &length);
+    if (length >= 19 && (s[0] == '-' || s[0] == '+' || (s[0] >= '1' && s[0] <= '9'))) {
+        Tcl_Size i = s[0] == '-' || s[0] == '+';
+        if (s[i] != '0') {
+            while (i < length && s[i] >= '0' && s[i] <= '9')
+                i++;
+            if (i == length)
+                return PyLong_FromString(s, NULL, 10);
+        }
+    }
+    if (Tcl_GetWideIntFromObj(interp, obj, &wide) == TCL_OK)
+        return PyLong_FromLongLong(wide);
+    return NULL;
+}
+
+static PyObject *
+increment_value(Tcl_Interp *interp, Tcl_Obj *obj, long increment)
+{
+    PyObject *number = integer_value(interp, obj);
+    if (!number) {
+        if (!PyErr_Occurred())
+            tcl_error(interp, PyExc_TypeError);
+        return NULL;
+    }
+    PyObject *step = PyLong_FromLong(increment);
+    PyObject *sum = step ? PyNumber_Add(number, step) : NULL;
+    Py_XDECREF(step);
+    Py_DECREF(number);
+    return sum;
+}
+
 static PyObject *
 TohilTclObj_incr(TohilTclObj *self, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"incr", NULL};
-    Tcl_WideInt wideValue = 0;
     long increment = 1;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|l", kwlist, &increment)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|l", kwlist, &increment))
         return NULL;
-    }
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    if (!obj)
         return NULL;
-
-    if (Tcl_GetWideIntFromObj(self->interp, selfobj, &wideValue) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    wideValue += increment;
-
-    Tcl_Obj *writeObj = TohilTclObj_writable_objptr(self);
-    if (writeObj == NULL)
-        return NULL;
-
-    Tcl_SetWideIntObj(writeObj, wideValue);
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
-        return NULL;
-
-    return PyLong_FromLongLong(wideValue);
+    PyObject *sum = increment_value(self->interp, obj, increment);
+    if (sum && replace_value(self, sum) < 0)
+        Py_CLEAR(sum);
+    return sum;
 }
 
-//
-// convert a python list into a tcl c-level objv and objc
-//
-// pyListToTclObjv(interp, pList, &objc, &objv);
-//
-// you must call pyListToObjv_teardown when done or you'll
-// leak memory
-//
-static void
-pyListToTclObjv(Tcl_Interp *interp, PyListObject *pList, int *intPtr, Tcl_Obj ***objvPtr)
-{
-    int i;
-
-    assert(PyList_Check(pList));
-    Py_ssize_t objc = PyList_GET_SIZE(pList);
-    // build up a tcl objv of the list elements
-    Tcl_Obj **objv = (Tcl_Obj **)ckalloc(sizeof(Tcl_Obj *) * objc);
-    for (i = 0; i < objc; i++) {
-        objv[i] = pyObjToTcl(interp, PyList_GET_ITEM(pList, i));
-        Tcl_IncrRefCount(objv[i]);
-    }
-    *objvPtr = objv;
-    *intPtr = objc;
-}
-
-//
-// teardown an objv created by pyListToObjv
-//
-static void
-pyListToObjv_teardown(int objc, Tcl_Obj **objv)
-{
-    int i;
-
-    // tear down the objv of the keys we created
-    for (i = 0; i < objc; i++) {
-        Tcl_DecrRefCount(objv[i]);
-    }
-    ckfree(objv);
-}
-
-//
-// getvar - set python tclobj to contain the value of a tcl var
-//
 static PyObject *
 TohilTclObj_getvar(TohilTclObj *self, PyObject *var)
 {
-    char *varString = (char *)PyUnicode_1BYTE_DATA(var);
-    Tcl_Obj *newObj = Tcl_GetVar2Ex(self->interp, varString, NULL, (TCL_LEAVE_ERR_MSG));
-    if (newObj == NULL) {
-        PyErr_SetString(PyExc_NameError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
+    Tcl_Obj *name = variable_name(self->interp, var);
+    if (!name)
+        return NULL;
+    Tcl_Obj *obj = retain_obj(Tcl_ObjGetVar2(self->interp, name, NULL, TCL_LEAVE_ERR_MSG));
+    release_obj(name);
+    if (!obj) {
+        tcl_error(self->interp, PyExc_NameError);
         return NULL;
     }
-
-    if (TohilTclObj_stuff_objptr(self, newObj) < 0)
+    int rc = TohilTclObj_stuff_objptr(self, obj);
+    release_obj(obj);
+    if (rc < 0)
         return NULL;
-
     Py_RETURN_NONE;
 }
 
-//
-// setvar - set set tcl var to point to the tcl object of a python tclobj
-//
 static PyObject *
 TohilTclObj_setvar(TohilTclObj *self, PyObject *var)
 {
-    char *varString = (char *)PyUnicode_1BYTE_DATA(var);
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
+    Tcl_Obj *name = variable_name(self->interp, var);
+    if (!name)
         return NULL;
-    // setvar handles incrementing the reference count
-    if (Tcl_SetVar2Ex(self->interp, varString, NULL, selfobj, (TCL_LEAVE_ERR_MSG)) == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
+    Tcl_Obj *obj = retain_obj(TohilTclObj_objptr(self));
+    int ok = obj && Tcl_ObjSetVar2(self->interp, name, NULL, obj, TCL_LEAVE_ERR_MSG);
+    release_obj(obj);
+    release_obj(name);
+    if (!ok) {
+        if (!PyErr_Occurred())
+            tcl_error(self->interp, PyExc_RuntimeError);
         return NULL;
     }
     Py_RETURN_NONE;
 }
 
-//
-// set - tclobj type set method can set an object to a lot
-// of possible python stuff -- NB there must be a better way
-//
 static PyObject *
 TohilTclObj_set(TohilTclObj *self, PyObject *pyObject)
 {
-    Tcl_Obj *newObj = pyObjToTcl(self->interp, pyObject);
-    if (newObj == NULL) {
+    if (replace_value(self, pyObject) < 0)
         return NULL;
-    }
-
-    if (TohilTclObj_stuff_objptr(self, newObj) < 0)
-        return NULL;
-
     Py_RETURN_NONE;
 }
 
-//
-// lindex - obtain the n'th element of tclobj as a tcl list.
-//
-// to=type can be used to control what python type is returned.
-//
+static PyObject *
+list_item(Tcl_Interp *interp, Tcl_Obj *list, Py_ssize_t index, PyObject *to)
+{
+    if (index < 0 || index > TCL_SIZE_MAX) {
+        PyErr_SetString(PyExc_IndexError, "list index out of range");
+        return NULL;
+    }
+    Tcl_Obj *item = NULL;
+    if (Tcl_ListObjIndex(interp, list, (Tcl_Size)index, &item) != TCL_OK) {
+        tcl_error(interp, PyExc_TypeError);
+        return NULL;
+    }
+    if (!item) {
+        PyErr_SetString(PyExc_IndexError, "list index out of range");
+        return NULL;
+    }
+    // Tcl 9 abstract lists may synthesize a zero-count element.
+    return tohil_python_return(interp, TCL_OK, to, item);
+}
+
 static PyObject *
 TohilTclObj_lindex(TohilTclObj *self, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"index", "to", NULL};
     PyObject *to = NULL;
-    int index = 0;
-    Tcl_Size length = 0;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "i|$O", kwlist, &index, &to))
+    Py_ssize_t index;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "n|$O", kwlist, &index, &to))
         return NULL;
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
-        return NULL;
-
-    if (Tcl_ListObjLength(self->interp, selfobj, &length) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    if (index < 0 || index >= length) {
-        PyErr_SetString(PyExc_IndexError, "list index out of range");
-        return NULL;
-    }
-
-    Tcl_Obj *resultObj = NULL;
-    if (Tcl_ListObjIndex(self->interp, selfobj, index, &resultObj) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    if (to == NULL && self->to != NULL)
-        to = self->to;
-
-    return tohil_python_return(self->interp, TCL_OK, to, resultObj);
+    Tcl_Obj *list = TohilTclObj_objptr(self);
+    return list ? list_item(self->interp, list, index, to ? to : self->to) : NULL;
 }
 
-//
-// lappend something to the tclobj
-//
 static PyObject *
-TohilTclObj_lappend(TohilTclObj *self, PyObject *pObject)
+append_value(TohilTclObj *self, PyObject *value, int extend)
 {
-    Tcl_Obj *newObj = pyObjToTcl(self->interp, pObject);
-    if (newObj == NULL) {
+    Tcl_Obj *item = pyObjToTcl(self->interp, value);
+    if (!item)
+        return NULL;
+    Tcl_Obj *list = begin_write(self);
+    if (!list) {
+        release_obj(item);
         return NULL;
     }
-
-    Tcl_Obj *writeObj = TohilTclObj_objptr_for_write(self);
-    if (writeObj == NULL)
+    int rc = extend ? Tcl_ListObjAppendList(self->interp, list, item)
+                    : Tcl_ListObjAppendElement(self->interp, list, item);
+    release_obj(item);
+    if (finish_write(self, list, rc, PyExc_RuntimeError) < 0)
         return NULL;
-
-    if (Tcl_ListObjAppendElement(self->interp, writeObj, newObj) == TCL_ERROR) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        Tcl_DecrRefCount(newObj);
-        return NULL;
-    }
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
-        return NULL;
-
-    // it worked
     Py_RETURN_NONE;
 }
 
-//
-// lappend_list, lappend a list of something to the tclobj
-//
-// if append object is a tclobj and the tclobj contents can be
-// treated as a list, it will be appended as the list
-//
-// if append object is a python list then its contents will be
-// appended to the list while being converted to tcl objects
-//
 static PyObject *
-TohilTclObj_lappend_list(TohilTclObj *self, PyObject *pObject)
+TohilTclObj_lappend(TohilTclObj *self, PyObject *value)
 {
-    Tcl_Obj *writeObj = TohilTclObj_objptr_for_write(self);
-    if (writeObj == NULL)
-        return NULL;
+    return append_value(self, value, 0);
+}
 
-    // if passed python object is a tclobj, use tcl list C stuff
-    // to append the list to the list
-    if (TohilTclObj_Check(pObject)) {
-        Tcl_Obj *appendListObj = TohilTclObj_objptr((TohilTclObj *)pObject);
-        if (appendListObj == NULL)
-            return NULL;
-
-        if (Tcl_ListObjAppendList(self->interp, writeObj, appendListObj) == TCL_ERROR) {
-            PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-            Tcl_DecrRefCount(appendListObj);
-            return NULL;
-        }
-        // if passed python object is a python list, use that and our
-        // python-to-tcl stuff to make a tcl list of it, and append
-        // that list to the tclobj's object, which is a list or an error
-        // is forthcoming
-    } else if (PyList_Check(pObject)) {
-        int objc;
-        Tcl_Obj **objv = NULL;
-
-        pyListToTclObjv(self->interp, (PyListObject *)pObject, &objc, &objv);
-        Tcl_Obj *appendListObj = Tcl_NewListObj(objc, objv);
-        pyListToObjv_teardown(objc, objv);
-
-        if (Tcl_ListObjAppendList(self->interp, writeObj, appendListObj) == TCL_ERROR) {
-            PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-            Tcl_DecrRefCount(appendListObj);
-            return NULL;
-        }
-    } else {
-        PyErr_Format(PyExc_TypeError, "lappend_list argument must be a tclobj or list, not %.200s", Py_TYPE(pObject)->tp_name);
+static PyObject *
+TohilTclObj_lappend_list(TohilTclObj *self, PyObject *value)
+{
+    if (!TohilTclObj_Check(value) && !PyList_Check(value)) {
+        PyErr_Format(PyExc_TypeError, "extend argument must be a tclobj or list, not %.200s", Py_TYPE(value)->tp_name);
         return NULL;
     }
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
-        return NULL;
-
-    // it worked
-    Py_RETURN_NONE;
+    return append_value(self, value, 1);
 }
 
 //
@@ -2070,242 +1494,104 @@ TohilTclObj_type(TohilTclObj *self, PyObject *Py_UNUSED(ignored))
     return Py_BuildValue("s", obj->typePtr->name);
 }
 
-//
-// insert an element into the tclobj list at the specified
-// location, like l.insert(0, "string")
-//
+static int
+list_replace(TohilTclObj *self, Py_ssize_t index, PyObject *value, int insert)
+{
+    Tcl_Obj *item = pyObjToTcl(self->interp, value);
+    if (!item)
+        return -1;
+    Tcl_Obj *list = begin_write(self);
+    if (!list) {
+        release_obj(item);
+        return -1;
+    }
+    Tcl_Size count;
+    int rc = Tcl_ListObjLength(self->interp, list, &count);
+    if (rc == TCL_OK) {
+        if (insert) {
+            if (index < 0)
+                index = index < -count ? 0 : index + count;
+            if (index > count)
+                index = count;
+        } else if (index < 0 || index >= count) {
+            PyErr_SetString(PyExc_IndexError, "list assignment index out of range");
+            rc = TCL_ERROR;
+        }
+    }
+    if (rc == TCL_OK)
+        rc = Tcl_ListObjReplace(self->interp, list, (Tcl_Size)index, !insert, 1, &item);
+    release_obj(item);
+    return finish_write(self, list, rc, PyExc_TypeError);
+}
+
 static PyObject *
 TohilTclObj_insert(TohilTclObj *self, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"i", "x", NULL};
-    int index = 0;
-    PyObject *pyInsertObj = NULL;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "iO", kwlist, &index, &pyInsertObj))
+    Py_ssize_t index;
+    PyObject *value;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "nO", kwlist, &index, &value))
         return NULL;
-
-    Tcl_Obj *newObj = pyObjToTcl(self->interp, pyInsertObj);
-    if (newObj == NULL) {
+    if (list_replace(self, index, value, 1) < 0)
         return NULL;
-    }
-
-    Tcl_Obj *writeObj = TohilTclObj_objptr_for_write(self);
-    if (writeObj == NULL)
-        return NULL;
-
-    if (Tcl_ListObjReplace(self->interp, writeObj, index, 0, 1, &newObj) == TCL_ERROR) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        Tcl_DecrRefCount(newObj);
-        return NULL;
-    }
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
-        return NULL;
-
-    // it worked
     Py_RETURN_NONE;
 }
 
-//
-// TohilTclObj_pop - remove the item at the given position in the list, and
-//   return it.  if no index is specified, remove and return the last item
-//   in the list.  raise IndexError: pop from empty list if list is empty.
-//
-//
+static int
+TohilTclObj_ass_item(TohilTclObj *self, Py_ssize_t index, PyObject *value)
+{
+    if (!value) {
+        PyErr_SetString(PyExc_TypeError, "item deletion is not supported");
+        return -1;
+    }
+    return list_replace(self, index, value, 0);
+}
+
 static PyObject *
 TohilTclObj_pop(TohilTclObj *self, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"i", "to", NULL};
-    int i = -999;
-    PyObject *to = NULL;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|i$O", kwlist, &i, &to)) {
+    PyObject *index = NULL, *to = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|O$O", kwlist, &index, &to))
         return NULL;
+    Py_ssize_t i = index ? PyNumber_AsSsize_t(index, PyExc_IndexError) : 0;
+    if (PyErr_Occurred())
+        return NULL;
+    Tcl_Obj *list = begin_write(self);
+    if (!list)
+        return NULL;
+    Tcl_Size count;
+    Tcl_Obj *item = NULL;
+    int rc = Tcl_ListObjLength(self->interp, list, &count);
+    if (rc == TCL_OK) {
+        if (!index)
+            i = count - 1;
+        if (i < 0 || i >= count) {
+            PyErr_SetString(PyExc_IndexError, count ? "pop index out of range" : "pop from empty list");
+            rc = TCL_ERROR;
+        } else {
+            rc = Tcl_ListObjIndex(self->interp, list, (Tcl_Size)i, &item);
+            if (rc == TCL_OK && item) {
+                retain_obj(item);
+                rc = Tcl_ListObjReplace(self->interp, list, (Tcl_Size)i, 1, 0, NULL);
+            } else {
+                item = NULL;
+                rc = TCL_ERROR;
+            }
+        }
     }
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr_for_write(self);
-    if (selfobj == NULL)
-        return NULL;
-
-    Tcl_Size size = 0;
-    if (Tcl_ListObjLength(self->interp, selfobj, &size) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    if (size == 0) {
-        PyErr_SetString(PyExc_IndexError, "pop from empty list");
-        return NULL;
-    }
-
-    if (i == -999)
-        i = size - 1;
-    else if (i < 0 || i >= size) {
-        PyErr_SetString(PyExc_IndexError, "pop index out of range");
-        return NULL;
-    }
-
-    // get the item
-    Tcl_Obj *resultObj = NULL;
-    if (Tcl_ListObjIndex(self->interp, selfobj, i, &resultObj) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-    Tcl_IncrRefCount(resultObj);
-
-    // remove the item for the list
-    if (Tcl_ListObjReplace(self->interp, selfobj, i, 1, 0, NULL) == TCL_ERROR) {
-        PyErr_SetString(PyExc_IndexError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-    if (TohilTclObj_possibly_stuff_var(self, selfobj) < 0)
-        return NULL;
-
-    if (to == NULL && self->to != NULL)
-        to = self->to;
-
-    return tohil_python_return(self->interp, TCL_OK, to, resultObj);
+    PyObject *result = NULL;
+    if (finish_write(self, list, rc, PyExc_TypeError) == 0)
+        result = tohil_python_return(self->interp, TCL_OK, to ? to : self->to, item);
+    release_obj(item);
+    return result;
 }
 
-static PyObject *TohilTclObj_subscript(TohilTclObj *, PyObject *);
-
-//
-// TohilTclObj_slice - return a python list containing a slice
-//   of the referenced tclobj as a list.
-//
-// significantly cribbed from cpython source for listobjects...
-//
 static PyObject *
-TohilTclObj_slice(TohilTclObj *self, Py_ssize_t ilow, Py_ssize_t ihigh)
+TohilTclObj_item(TohilTclObj *self, Py_ssize_t index)
 {
-    PyListObject *np;
-    Tcl_Size listObjc;
-    Tcl_Obj **listObjv;
-    Tcl_Obj **src;
-    Py_ssize_t i, len;
-    len = ihigh - ilow;
-
-    Tcl_Size size = 0;
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
-        return NULL;
-
-    // get the list size and crack the list into a list objc and objv.
-    // any failure here probably means the object can't be represented as a list.
-    if (Tcl_ListObjLength(self->interp, selfobj, &size) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    if (Tcl_ListObjGetElements(self->interp, selfobj, &listObjc, &listObjv) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    np = (PyListObject *)PyList_New(len);
-    if (np == NULL) {
-        return NULL;
-    }
-
-    // src is a pointer to an array of pointers of obj,
-    // adjust it to the starting object and we'll walk it forward
-    src = &listObjv[ilow];
-    for (i = 0; i < len; i++) {
-        // create a new tclobj object and store
-        // it into the python list we are making
-        PyObject *v = tohil_python_return(self->interp, TCL_OK, self->to, src[i]);
-        PyList_SET_ITEM(np, i, v);
-    }
-    return (PyObject *)np;
-}
-
-//
-// TohilTclObj_item - return the i'th element of a tclobj containing
-//   a list, or set an error and return NULL if something's wrong
-//
-static PyObject *
-TohilTclObj_item(TohilTclObj *self, Py_ssize_t i)
-{
-    Tcl_Size size = 0;
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
-        return NULL;
-
-    if (Tcl_ListObjLength(self->interp, selfobj, &size) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    if (i < 0 || i >= size) {
-        PyErr_SetString(PyExc_IndexError, "list index out of range");
-        return NULL;
-    }
-
-    Tcl_Size listObjc;
-    Tcl_Obj **listObjv;
-
-    if (Tcl_ListObjGetElements(self->interp, selfobj, &listObjc, &listObjv) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    PyObject *ret = tohil_python_return(self->interp, TCL_OK, self->to, listObjv[i]);
-    Py_INCREF(ret);
-    return ret;
-}
-
-//
-// TohilTclObj_ass_item - assign an item into a tclobj containing a list
-//
-static int
-TohilTclObj_ass_item(TohilTclObj *self, Py_ssize_t i, PyObject *v)
-{
-    Tcl_Size size = 0;
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
-        return -1;
-
-    if (Tcl_ListObjLength(self->interp, selfobj, &size) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return -1;
-    }
-
-    if (i < 0 || i >= size) {
-        PyErr_SetString(PyExc_IndexError, "list assignment index out of range");
-        return -1;
-    }
-
-    if (v == NULL) {
-        PyErr_SetString(PyExc_RuntimeError, "slice assignment not implemented");
-        return -1;
-        // return list_ass_slice(self, i, i+1, v);
-    }
-
-    Tcl_Obj *obj = pyObjToTcl(self->interp, v);
-    if (obj == NULL) {
-        return -1;
-    }
-
-    Tcl_Obj *writeObj = TohilTclObj_objptr_for_write(self);
-    if (writeObj == NULL)
-        return -1;
-
-    if (Tcl_IsShared(writeObj)) {
-        Tcl_DecrRefCount(writeObj);
-        writeObj = Tcl_DuplicateObj(writeObj);
-    }
-
-    if (Tcl_ListObjReplace(self->interp, writeObj, i, 1, 1, &obj) == TCL_ERROR) {
-        PyErr_SetString(PyExc_IndexError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return -1;
-    }
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
-        return -1;
-
-    return 0;
+    Tcl_Obj *list = TohilTclObj_objptr(self);
+    return list ? list_item(self->interp, list, index, self->to) : NULL;
 }
 
 //
@@ -2316,261 +1602,191 @@ TohilTclObj_ass_item(TohilTclObj *self, Py_ssize_t i, PyObject *v)
 //
 //
 static Py_ssize_t
-TohilTclObj_length(TohilTclObj *self, Py_ssize_t i)
+TohilTclObj_length(PyObject *object)
 {
+    TohilTclObj *self = (TohilTclObj *)object;
     Tcl_Size size = 0;
     Tcl_Obj *selfobj = TohilTclObj_objptr(self);
     if (selfobj == NULL)
         return -1;
 
     if (Tcl_ListObjLength(self->interp, selfobj, &size) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
+        tcl_error(self->interp, PyExc_TypeError);
         return -1;
     }
 
     return size;
 }
 
-//
-// concatenate a tclobj object with some other python
-//   object, possible a tclobj object, but not necessarily,
-//   and return the result as a str
-//
-//   will be invoked by tclobj "+" operator when tclobj doesn't
-//   contain a number
-//
 static PyObject *
 TohilTclObj_concat(TohilTclObj *self, PyObject *item)
 {
-    Tcl_Obj *tItem;
-    if (TohilTclObj_Check(item)) {
-        tItem = TohilTclObj_objptr((TohilTclObj *)item);
-    } else {
-        tItem = _pyObjToTcl(self->interp, item);
-        if (tItem == NULL)
-            Py_RETURN_NOTIMPLEMENTED;
-    }
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
+    Tcl_Obj *other = pyObjToTcl(self->interp, item);
+    if (!other)
         return NULL;
-
-    Tcl_Obj *returnObj = Tcl_DuplicateObj(selfobj);
-    Tcl_AppendObjToObj(returnObj, tItem);
-    Tcl_DString ds;
-    PyObject *pRet = Py_BuildValue("s", tohil_TclObjToUTF8DString(self->interp, returnObj, &ds));
-    Tcl_DecrRefCount(returnObj);
-    return pRet;
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    PyObject *result = NULL;
+    if (obj) {
+        Tcl_Obj *copy = retain_obj(Tcl_DuplicateObj(obj));
+        Tcl_AppendObjToObj(copy, other);
+        result = tcl_string(self->interp, copy);
+        release_obj(copy);
+    }
+    release_obj(other);
+    return result;
 }
 
-//
-// in-place concatenation - concatenate something grabbed from
-//   a python object onto the end of a tclobj object.
-//
-//   this will be invoked by tclobj "+=" operator when tclobj doesn't
-//   contain a number
-//
 static PyObject *
 TohilTclObj_inplace_concat(TohilTclObj *self, PyObject *item)
 {
-    Tcl_Obj *tItem = NULL;
-    if (TohilTclObj_Check(item)) {
-        tItem = TohilTclObj_objptr((TohilTclObj *)item);
-        if (tItem == NULL)
-            return NULL;
-    } else {
-        tItem = _pyObjToTcl(self->interp, item);
-        if (tItem == NULL)
-            Py_RETURN_NOTIMPLEMENTED;
+    Tcl_Obj *other = pyObjToTcl(self->interp, item);
+    if (!other)
+        return NULL;
+    Tcl_Obj *obj = begin_write(self);
+    if (!obj) {
+        release_obj(other);
+        return NULL;
     }
-
-    Tcl_Obj *writeObj = TohilTclObj_objptr_for_write(self);
-    if (writeObj == NULL)
+    Tcl_AppendObjToObj(obj, other);
+    release_obj(other);
+    if (finish_write(self, obj, TCL_OK, PyExc_RuntimeError) < 0)
         return NULL;
-
-    Tcl_AppendObjToObj(writeObj, tItem);
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
-        return NULL;
-
     Py_INCREF(self);
     return (PyObject *)self;
 }
 
-//
-// TohilTclObj_subscript - subscript a tclobj.  we treat the tclobj
-//   as a list, so item can be an integer (to obtain a single element),
-//   or a slice (to obtain zero or more elements.)
-//
 static PyObject *
 TohilTclObj_subscript(TohilTclObj *self, PyObject *item)
 {
-    Tcl_Size size = 0;
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
-        return NULL;
-
-    if (Tcl_ListObjLength(self->interp, selfobj, &size) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-
-    if (PyIndex_Check(item)) {
-        Py_ssize_t i;
-        i = PyNumber_AsSsize_t(item, PyExc_IndexError);
-        if (i == -1 && PyErr_Occurred())
+    Py_ssize_t start, stop, step;
+    int slice = PySlice_Check(item);
+    if (slice) {
+        if (PySlice_Unpack(item, &start, &stop, &step) < 0)
             return NULL;
-        if (i < 0)
-            i += size;
-
-        if (i < 0 || i >= size) {
-            PyErr_SetString(PyExc_IndexError, "list index out of range");
+    } else if (PyIndex_Check(item)) {
+        start = PyNumber_AsSsize_t(item, PyExc_IndexError);
+        if (PyErr_Occurred())
             return NULL;
-        }
-
-        Tcl_Obj *resultObj = NULL;
-        if (Tcl_ListObjIndex(self->interp, selfobj, i, &resultObj) == TCL_ERROR) {
-            PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-            return NULL;
-        }
-        return tohil_python_return(self->interp, TCL_OK, self->to, resultObj);
-    } else if (PySlice_Check(item)) {
-        Py_ssize_t start, stop, step, slicelength, i;
-        size_t cur;
-        PyObject *result;
-        PyObject *it;
-
-        if (PySlice_Unpack(item, &start, &stop, &step) < 0) {
-            return NULL;
-        }
-
-        slicelength = PySlice_AdjustIndices(size, &start, &stop, step);
-
-        if (slicelength <= 0) {
-            return tohil_python_return(self->interp, TCL_OK, self->to, Tcl_NewObj());
-        } else if (step == 1) {
-            return TohilTclObj_slice(self, start, stop);
-        } else {
-            result = PyList_New(slicelength);
-            if (!result)
-                return NULL;
-
-            Tcl_Size listObjc;
-            Tcl_Obj **listObjv;
-
-            if (Tcl_ListObjGetElements(self->interp, selfobj, &listObjc, &listObjv) == TCL_ERROR) {
-                PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-                return NULL;
-            }
-
-            for (cur = start, i = 0; i < slicelength; cur += (size_t)step, i++) {
-                it = tohil_python_return(self->interp, TCL_OK, self->to, listObjv[cur]);
-                PyList_SET_ITEM(result, i, it);
-            }
-            return result;
-        }
     } else {
         PyErr_Format(PyExc_TypeError, "list indices must be integers or slices, not %.200s", Py_TYPE(item)->tp_name);
         return NULL;
     }
+    Tcl_Obj *list = TohilTclObj_objptr(self);
+    if (!list)
+        return NULL;
+    Tcl_Size size;
+    if (Tcl_ListObjLength(self->interp, list, &size) != TCL_OK) {
+        tcl_error(self->interp, PyExc_TypeError);
+        return NULL;
+    }
+    if (!slice)
+        return list_item(self->interp, list, start < 0 ? start + size : start, self->to);
+
+    // Conversion callbacks may replace the wrapper or its converter.
+    retain_obj(list);
+    PyObject *to = self->to;
+    Py_XINCREF(to);
+    Py_ssize_t count = PySlice_AdjustIndices(size, &start, &stop, step);
+    PyObject *result = PyList_New(count);
+    for (Py_ssize_t i = 0; result && i < count; i++) {
+        PyObject *value = list_item(self->interp, list, start, to);
+        if (!value) {
+            Py_CLEAR(result);
+            break;
+        }
+        PyList_SET_ITEM(result, i, value);
+        if (i + 1 < count)
+            start += step;
+    }
+    Py_XDECREF(to);
+    release_obj(list);
+    return result;
 }
 
-//
-// tclobj iterator type
-//
-
+// Iterators own a snapshot, independent of subsequent wrapper writes.
 typedef struct {
-    PyObject_HEAD;
-    TohilTclObj *tohilObj;
-    int i;
-    int done;
+    PyObject_HEAD
+    Tcl_Interp *interp;
+    Tcl_Obj *list;
+    PyObject *owner;
+    PyObject *to;
+    Tcl_Size index;
+    Tcl_Size length;
 } TohilTclObj_IterObj;
 
-//
-// TohilTclObj_iter() - returns a tclobj iterator object that can
-//   iterate over a tclobj.
-//
 static PyObject *
 TohilTclObjIter(TohilTclObj *self)
 {
-    // printf("TohilTclObjIter\n");
-
-    TohilTclObj_IterObj *pIter = (TohilTclObj_IterObj *)PyObject_New(TohilTclObj_IterObj, &TohilTclObj_IterType);
-
-    pIter->tohilObj = self;
-    if (self->tclobj != NULL) {
-        Tcl_IncrRefCount(self->tclobj);
+    Tcl_Obj *list = TohilTclObj_objptr(self);
+    if (!list)
+        return NULL;
+    Tcl_Size length;
+    if (Tcl_ListObjLength(self->interp, list, &length) != TCL_OK) {
+        tcl_error(self->interp, PyExc_TypeError);
+        return NULL;
     }
-    Py_INCREF(self);
-    pIter->i = 0;
-    pIter->done = 0;
-    Py_INCREF(pIter);
-    return (PyObject *)pIter;
+    retain_obj(list);
+    TohilTclObj_IterObj *it = PyObject_GC_New(TohilTclObj_IterObj, &TohilTclObj_IterType);
+    if (!it) {
+        release_obj(list);
+        return NULL;
+    }
+    it->interp = self->interp;
+    it->owner = interp_owner(self->interp);
+    it->list = list;
+    it->length = length;
+    it->index = 0;
+    it->to = self->to;
+    Py_XINCREF(it->to);
+    PyObject_GC_Track(it);
+    return (PyObject *)it;
 }
 
-//
-// tclobj's iternext
-//
+static int
+list_iter_traverse(TohilTclObj_IterObj *it, visitproc visit, void *arg)
+{
+    Py_VISIT(it->to);
+    Py_VISIT(it->owner);
+    return 0;
+}
+
+static int
+list_iter_clear(TohilTclObj_IterObj *it)
+{
+    release_obj(it->list);
+    it->list = NULL;
+    Py_CLEAR(it->to);
+    Py_CLEAR(it->owner);
+    return 0;
+}
+
 static PyObject *
-TohilTclObj_iternext(TohilTclObj_IterObj *self)
+TohilTclObj_iternext(TohilTclObj_IterObj *it)
 {
-    // printf("TohilTclObj_iternext\n");
-    Tcl_Size length = 0;
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self->tohilObj);
-    Tcl_Interp *interp = self->tohilObj->interp;
-    if (Tcl_ListObjLength(interp, selfobj, &length) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
+    if (!it->list || it->index >= it->length) {
+        list_iter_clear(it);
         return NULL;
     }
-
-    // the iterator is outside the range.  by python docs,
-    // return a stop-iteration exception, even multiple times.
-    if (self->i >= length) {
-        // but only once, decrement the reference count to
-        // the tcl object we've been iterating, if it exists.
-        if (!self->done) {
-            self->done = 1;
-            if (self->tohilObj->tclobj != NULL) {
-                Tcl_DecrRefCount(self->tohilObj->tclobj);
-            }
-        }
-        PyErr_SetNone(PyExc_StopIteration);
-        return NULL;
-    }
-
-    Tcl_Obj *resultObj = NULL;
-    if (Tcl_ListObjIndex(interp, selfobj, self->i, &resultObj) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
-    }
-
-    self->i++;
-    return tohil_python_return(interp, TCL_OK, NULL, resultObj);
+    return list_item(it->interp, it->list, it->index++, it->to);
 }
 
-//
-// deallocate function for python tclobj iter object types
-//
 static void
-TohilTclObjIter_dealloc(TohilTclObj_IterObj *self)
+TohilTclObjIter_dealloc(TohilTclObj_IterObj *it)
 {
-    // NB we need to do var shadowing with tcldicts too
-    if (self->tohilObj->tclobj != NULL) {
-        Tcl_DecrRefCount(self->tohilObj->tclobj);
-    }
-    Py_XDECREF(self->tohilObj);
-    Py_TYPE(self)->tp_free((PyObject *)self);
+    PyObject_GC_UnTrack(it);
+    list_iter_clear(it);
+    PyObject_GC_Del(it);
 }
 
 static PyTypeObject TohilTclObj_IterType = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "tohil_tclobj_iter",
     .tp_basicsize = sizeof(TohilTclObj_IterObj),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)list_iter_traverse,
+    .tp_clear = (inquiry)list_iter_clear,
     .tp_doc = "tohil tclobj iterator type",
     .tp_dealloc = (destructor)TohilTclObjIter_dealloc,
-    .tp_iter = (getiterfunc)PyObject_SelfIter,
+    .tp_iter = PyObject_SelfIter,
     .tp_iternext = (iternextfunc)TohilTclObj_iternext,
 };
 
@@ -2592,112 +1808,70 @@ typedef struct {
     PyObject *to;
     Tcl_Interp *interp;
     Tcl_Obj *dictObj;
+    PyObject *owner;
     Tcl_DictSearch search;
 } Tohil_TD_IterObj;
 
-static PyObject *
-Tohil_TD_iter(Tohil_TD_IterObj *self)
+static int
+dict_iter_traverse(Tohil_TD_IterObj *it, visitproc visit, void *arg)
 {
-    // printf("Tohil_TD_iter\n");
-    Py_INCREF(self);
+    Py_VISIT(it->to);
+    Py_VISIT(it->owner);
+    return 0;
+}
 
-    self->started = 0;
-    self->done = 0;
-
-    return (PyObject *)self;
+static int
+dict_iter_clear(Tohil_TD_IterObj *it)
+{
+    if (it->started) {
+        Tcl_DictObjDone(&it->search);
+        it->started = 0;
+    }
+    it->done = 1;
+    release_obj(it->dictObj);
+    it->dictObj = NULL;
+    Py_CLEAR(it->to);
+    Py_CLEAR(it->owner);
+    return 0;
 }
 
 enum td_itertype { Iter, Keys, Values, Items };
 
-//
-// td's iternext - we have to do the DictObjFirst here since
-//   tcl's version, first gives you also the first result.
-//
 static PyObject *
 Tohil_TD_multi_iternext(Tohil_TD_IterObj *self, enum td_itertype itertype)
 {
-    // printf("Tohil_TD_iternext\n");
-    Tcl_Obj *keyObj = NULL;
-    Tcl_Obj *valueObj = NULL;
-    int done = 0;
-
-    int utf8len;
-    char *utf8string;
-
-    if (self->done) {
-    done:
-        PyErr_SetNone(PyExc_StopIteration);
+    if (self->done)
         return NULL;
-    }
-
-    if (self->started == 0) {
-        self->started = 1;
-        // substitute &valueObj for NULL below if you also want the value
-        if (Tcl_DictObjFirst(self->interp, self->dictObj, &self->search, &keyObj, &valueObj, &done) == TCL_ERROR) {
-            PyErr_Format(PyExc_TypeError, "tclobj contents cannot be converted into a td");
+    Tcl_Obj *keyObj, *valueObj;
+    int done;
+    if (!self->started) {
+        if (Tcl_DictObjFirst(self->interp, self->dictObj, &self->search, &keyObj, &valueObj, &done) != TCL_OK) {
+            tcl_error(self->interp, PyExc_TypeError);
+            dict_iter_clear(self);
             return NULL;
         }
+        self->started = 1;
     } else {
-        // not the first time though, get the next entry
         Tcl_DictObjNext(&self->search, &keyObj, &valueObj, &done);
     }
-
     if (done) {
-        Tcl_DictObjDone(&self->search);
-        self->done = 1;
-        Tcl_DecrRefCount(self->dictObj);
-        self->dictObj = NULL;
-        Py_XDECREF(self->to);
-        self->to = NULL;
-        goto done;
-    }
-
-    if (itertype == Keys || itertype == Values || (itertype == Iter && self->to == NULL)) {
-        Tcl_Size tclStringSize;
-        char *tclString;
-
-        if (itertype != Values) {
-            tclString = Tcl_GetStringFromObj(keyObj, &tclStringSize);
-        } else {
-            tclString = Tcl_GetStringFromObj(valueObj, &tclStringSize);
-        }
-
-        if (tohil_TclToUTF8(self->interp, tclString, tclStringSize, &utf8string, &utf8len) != TCL_OK) {
-            PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-            return NULL;
-        }
-        PyObject *pObj = Py_BuildValue("s#", utf8string, utf8len);
-        ckfree(utf8string);
-        return pObj;
-    }
-
-    // they specified a to, return a tuple
-    PyObject *pRetTuple = PyTuple_New(2);
-
-    Tcl_Size tclStringSize;
-    char *tclString = Tcl_GetStringFromObj(keyObj, &tclStringSize);
-
-    if (tohil_TclToUTF8(self->interp, tclString, tclStringSize, &utf8string, &utf8len) != TCL_OK) {
-        PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
+        dict_iter_clear(self);
         return NULL;
     }
-    PyTuple_SET_ITEM(pRetTuple, 0, Py_BuildValue("s#", utf8string, utf8len));
-    ckfree(utf8string);
+    if (itertype == Keys || (itertype == Iter && !self->to))
+        return tcl_string(self->interp, keyObj);
 
-    if (self->to == NULL) {
-        // no "to" specified, stuff the value into item 1 of the tuple
-        tclString = Tcl_GetStringFromObj(valueObj, &tclStringSize);
-        if (tohil_TclToUTF8(self->interp, tclString, tclStringSize, &utf8string, &utf8len) != TCL_OK) {
-            PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-            return NULL;
-        }
-        PyTuple_SET_ITEM(pRetTuple, 1, Py_BuildValue("s#", utf8string, utf8len));
-        ckfree(utf8string);
-    } else {
-        PyTuple_SET_ITEM(pRetTuple, 1, tohil_python_return(self->interp, TCL_OK, self->to, valueObj));
-    }
-
-    return pRetTuple;
+    PyObject *key = itertype == Values ? NULL : tcl_string(self->interp, keyObj);
+    if (!key && itertype != Values)
+        return NULL;
+    PyObject *value = self->to ? tohil_python_return(self->interp, TCL_OK, self->to, valueObj)
+                               : tcl_string(self->interp, valueObj);
+    if (!key)
+        return value;
+    PyObject *pair = value ? PyTuple_Pack(2, key, value) : NULL;
+    Py_DECREF(key);
+    Py_XDECREF(value);
+    return pair;
 }
 
 static PyObject *
@@ -2724,84 +1898,64 @@ Tohil_TD_items_iternext(Tohil_TD_IterObj *self)
     return Tohil_TD_multi_iternext(self, Items);
 }
 
-static PyObject *
-Tohil_TD_iter_repr(Tohil_TD_IterObj *self)
-{
-    PyObject *seq;
-    PyObject *result = NULL;
-    Py_ssize_t rc;
-
-    rc = Py_ReprEnter((PyObject *)self);
-    if (rc != 0) {
-        return rc > 0 ? PyUnicode_FromString("...") : NULL;
-    }
-    seq = PySequence_List((PyObject *)self);
-    if (seq == NULL) {
-        goto Done;
-    }
-    result = PyUnicode_FromFormat("%s(%R)", Py_TYPE(self)->tp_name, seq);
-    Py_DECREF(seq);
-
-Done:
-    Py_ReprLeave((PyObject *)self);
-    return result;
-}
-
-//
-// deallocate function for python tcldict iter object types
-//
 static void
-TohilTclDictIter_dealloc(Tohil_TD_IterObj *self)
+TohilTclDictIter_dealloc(Tohil_TD_IterObj *it)
 {
-    // NB we need to do var shadowing with tcldicts too
-    if (self->dictObj != NULL)
-        Tcl_DecrRefCount(self->dictObj);
-    Py_XDECREF(self->to);
-    Py_TYPE(self)->tp_free((PyObject *)self);
+    PyObject_GC_UnTrack(it);
+    dict_iter_clear(it);
+    PyObject_GC_Del(it);
 }
 
 static PyTypeObject Tohil_TD_IterType = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "tohil.td_iter",
     .tp_basicsize = sizeof(Tohil_TD_IterObj),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)dict_iter_traverse,
+    .tp_clear = (inquiry)dict_iter_clear,
     .tp_doc = "tohil TD iterator type",
     .tp_dealloc = (destructor)TohilTclDictIter_dealloc,
-    .tp_iter = (getiterfunc)Tohil_TD_iter,
+    .tp_iter = PyObject_SelfIter,
     .tp_iternext = (iternextfunc)Tohil_TD_iternext,
-    .tp_repr = (reprfunc)Tohil_TD_iter_repr,
+
 };
 
 static PyTypeObject Tohil_TD_IterKeysType = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "tohil.td_keys",
     .tp_basicsize = sizeof(Tohil_TD_IterObj),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)dict_iter_traverse,
+    .tp_clear = (inquiry)dict_iter_clear,
     .tp_doc = "tohil TD keys iterator object",
     .tp_dealloc = (destructor)TohilTclDictIter_dealloc,
-    .tp_iter = (getiterfunc)Tohil_TD_iter,
+    .tp_iter = PyObject_SelfIter,
     .tp_iternext = (iternextfunc)Tohil_TD_keys_iternext,
-    .tp_repr = (reprfunc)Tohil_TD_iter_repr,
+
 };
 
 static PyTypeObject Tohil_TD_IterValuesType = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "tohil.td_values",
     .tp_basicsize = sizeof(Tohil_TD_IterObj),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)dict_iter_traverse,
+    .tp_clear = (inquiry)dict_iter_clear,
     .tp_doc = "tohil TD values iterator object",
     .tp_dealloc = (destructor)TohilTclDictIter_dealloc,
-    .tp_iter = (getiterfunc)Tohil_TD_iter,
+    .tp_iter = PyObject_SelfIter,
     .tp_iternext = (iternextfunc)Tohil_TD_values_iternext,
-    .tp_repr = (reprfunc)Tohil_TD_iter_repr,
+
 };
 
 static PyTypeObject Tohil_TD_IterItemsType = {
     PyVarObject_HEAD_INIT(NULL, 0).tp_name = "tohil.td_items",
     .tp_basicsize = sizeof(Tohil_TD_IterObj),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)dict_iter_traverse,
+    .tp_clear = (inquiry)dict_iter_clear,
     .tp_doc = "tohil TD items iterator object",
     .tp_dealloc = (destructor)TohilTclDictIter_dealloc,
-    .tp_iter = (getiterfunc)Tohil_TD_iter,
+    .tp_iter = PyObject_SelfIter,
     .tp_iternext = (iternextfunc)Tohil_TD_items_iternext,
-    .tp_repr = (reprfunc)Tohil_TD_iter_repr,
+
 };
 
 //
@@ -2824,7 +1978,7 @@ tclobj_nb_bool(TohilTclObj *self)
         return -1;
 
     if (Tcl_GetBooleanFromObj(self->interp, selfobj, &intValue) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
+        tcl_error(self->interp, PyExc_TypeError);
         return -1;
     }
     return intValue;
@@ -2833,608 +1987,263 @@ tclobj_nb_bool(TohilTclObj *self)
 static PyObject *
 tclobj_nb_long(PyObject *p)
 {
-    Tcl_WideInt wideValue = 0;
-
     TohilTclObj *self = (TohilTclObj *)p;
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    if (!obj)
         return NULL;
-
-    if (Tcl_GetWideIntFromObj(self->interp, selfobj, &wideValue) == TCL_ERROR) {
-        double doubleValue = 0;
-        if (Tcl_GetDoubleFromObj(NULL, selfobj, &doubleValue) == TCL_OK) {
-            return PyLong_FromDouble(doubleValue);
-        }
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-    return PyLong_FromLongLong(wideValue);
+    PyObject *number = integer_value(NULL, obj);
+    if (number || PyErr_Occurred())
+        return number;
+    double d;
+    if (Tcl_GetDoubleFromObj(self->interp, obj, &d) == TCL_OK)
+        return PyLong_FromDouble(d);
+    tcl_error(self->interp, PyExc_TypeError);
+    return NULL;
 }
 
 static PyObject *
 tclobj_nb_float(PyObject *p)
 {
-    double doubleValue = 0;
     TohilTclObj *self = (TohilTclObj *)p;
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    if (!obj)
         return NULL;
-
-    if (Tcl_GetDoubleFromObj(self->interp, selfobj, &doubleValue) == TCL_ERROR) {
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-        return NULL;
-    }
-    return PyFloat_FromDouble(doubleValue);
+    double d;
+    if (Tcl_GetDoubleFromObj(self->interp, obj, &d) == TCL_OK)
+        return PyFloat_FromDouble(d);
+    tcl_error(self->interp, PyExc_TypeError);
+    return NULL;
 }
 
-static int
-tohil_pyobj_to_number(PyObject *v, Tcl_WideInt *widePtr, double *doublePtr, Tcl_Interp **interpPtr)
-{
-    if (PyLong_Check(v)) {
-        *widePtr = PyLong_AsLongLong(v);
-        return 0;
-    }
-
-    if (PyFloat_Check(v)) {
-        *doublePtr = PyFloat_AsDouble(v);
-        return 1;
-    }
-
-    if (TohilTclObj_Check(v)) {
-        TohilTclObj *self = (TohilTclObj *)v;
-
-        // if the passed in pointer to an interpreter pointer isn't null,
-        // store the interpreter pointer
-        if (interpPtr != NULL)
-            *interpPtr = self->interp;
-
-        // get the tclobj pointer or the tcl object referenced by the tclvar
-        Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-        if (selfobj == NULL)
-            return -1;
-
-        if (Tcl_GetWideIntFromObj(self->interp, selfobj, widePtr) == TCL_OK) {
-            return 0;
-        }
-
-        if (Tcl_GetDoubleFromObj(NULL, selfobj, doublePtr) == TCL_OK) {
-            return 1;
-        }
-
-        return -1;
-    }
-    return 2;
-}
-
-enum tclobj_unary_op { Abs, Negative, Positive, Invert };
-
+// Use Tcl's number syntax and Python's arithmetic. In particular, avoid
+// C signed overflow, invalid shifts and truncating division for divmod.
 static PyObject *
-tclobj_nb_unaryop(PyObject *v, enum tclobj_unary_op operator)
+numeric_operand(PyObject *value, int allow_concat)
 {
-    Tcl_Interp *interp = NULL;
-    double doubleV = 0.0;
-    Tcl_WideInt wideV = 0;
-    int vFloat = tohil_pyobj_to_number(v, &wideV, &doubleV, &interp);
-    if (vFloat < 0) {
-        assert(interp != NULL);
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
+    if (PyLong_Check(value) || PyFloat_Check(value)) {
+        Py_INCREF(value);
+        return value;
     }
-
-    if (vFloat) {
-        switch (operator) {
-        case Abs:
-            return PyFloat_FromDouble(fabs(doubleV));
-
-        case Negative:
-            return PyFloat_FromDouble(-doubleV);
-
-        case Positive:
-            return PyFloat_FromDouble(doubleV);
-
-        default:
-            Py_RETURN_NOTIMPLEMENTED;
-        }
-    } else {
-        switch (operator) {
-        case Abs:
-            return PyLong_FromLongLong(labs(wideV));
-
-        case Negative:
-            return PyLong_FromLongLong(-wideV);
-
-        case Positive:
-            return PyLong_FromLongLong(wideV);
-
-        case Invert:
-            return PyLong_FromLongLong(~wideV);
-
-        default:
-            Py_RETURN_NOTIMPLEMENTED;
-        }
-    }
-}
-
-enum tclobj_op { Add, Sub, Mul, And, Or, Xor, Lshift, Rshift, Remainder, Divmod, Truediv, Floordiv };
-
-static PyObject *
-tclobj_nb_binop(PyObject *v, PyObject *w, enum tclobj_op operator)
-{
-    double doubleV = 0.0;
-    Tcl_WideInt wideV = 0;
-    Tcl_Interp *vInterp = NULL;
-    int vFloat = tohil_pyobj_to_number(v, &wideV, &doubleV, &vInterp);
-
-    double doubleW = 0.0;
-    Tcl_WideInt wideW = 0;
-    Tcl_Interp *wInterp = NULL;
-    int wFloat = tohil_pyobj_to_number(w, &wideW, &doubleW, &wInterp);
-
-    lldiv_t lldiv_res;
-    double quotient;
-    double remainder;
-
-    if (vFloat < 0 || wFloat < 0) {
-        if (operator== Add) {
-            Py_RETURN_NOTIMPLEMENTED;
-        }
-        Tcl_Interp *interp = (vInterp != NULL) ? vInterp : wInterp;
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-        return NULL;
-    } else if ((vFloat == 2) || (wFloat == 2)) {
+    if (!TohilTclObj_Check(value))
         Py_RETURN_NOTIMPLEMENTED;
-    }
-
-    if (vFloat || wFloat) {
-        if (!wFloat) {
-            doubleW = wideW;
-        } else if (!vFloat) {
-            doubleV = wideV;
-        }
-
-        switch (operator) {
-        case Add:
-            return PyFloat_FromDouble(doubleV + doubleW);
-
-        case Sub:
-            return PyFloat_FromDouble(doubleV - doubleW);
-
-        case Mul:
-            return PyFloat_FromDouble(doubleV * doubleW);
-
-        case Truediv:
-            if (doubleW == 0.0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            return PyFloat_FromDouble(doubleV / doubleW);
-
-        case Floordiv:
-            double mod, floordiv;
-
-            if (doubleW == 0.0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            _float_div_mod(doubleV, doubleW, &floordiv, &mod);
-            return PyFloat_FromDouble(floordiv);
-
-        case Remainder:
-            if (doubleW == 0.0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            mod = fmod(doubleV, doubleW);
-            if (mod) {
-                /* ensure the remainder has the same sign as the denominator */
-                if ((doubleW < 0) != (mod < 0)) {
-                    mod += doubleW;
-                }
-            } else {
-                /* the remainder is zero, and in the presence of signed zeroes
-                 * fmod returns different results across platforms; ensure
-                 * it has the same sign as the denominator. */
-                mod = copysign(0.0, doubleW);
-            }
-            return PyFloat_FromDouble(mod);
-
-        case Divmod:
-            if (doubleW == 0.0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            _float_div_mod(doubleV, doubleW, &quotient, &remainder);
-            return Py_BuildValue("dd", quotient, remainder);
-
-        default:
-            Py_RETURN_NOTIMPLEMENTED;
-        }
-    } else {
-        switch (operator) {
-        case Add:
-            return PyLong_FromLongLong(wideV + wideW);
-
-        case Sub:
-            return PyLong_FromLongLong(wideV - wideW);
-
-        case Mul:
-            return PyLong_FromLongLong(wideV * wideW);
-
-        case And:
-            return PyLong_FromLongLong(wideV & wideW);
-
-        case Or:
-            return PyLong_FromLongLong(wideV | wideW);
-
-        case Xor:
-            return PyLong_FromLongLong(wideV ^ wideW);
-
-        case Lshift:
-            return PyLong_FromLongLong(wideV << wideW);
-
-        case Rshift:
-            return PyLong_FromLongLong(wideV >> wideW);
-
-        case Truediv:
-            if (wideW == 0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            return PyFloat_FromDouble((double)wideV / (double)wideW);
-
-        case Floordiv:
-            if (wideW == 0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            lldiv_res = lldiv(wideV, wideW);
-            if (lldiv_res.rem != 0 && ((wideV < 0) ^ (wideW < 0))) {
-                lldiv_res.quot--;
-            }
-            return PyLong_FromLongLong(lldiv_res.quot);
-
-        case Remainder:
-            if (wideW == 0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            return PyLong_FromLongLong(((wideV % wideW) + wideW) % wideW);
-
-        case Divmod:
-            if (wideW == 0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            lldiv_res = lldiv(wideV, wideW);
-            return Py_BuildValue("LL", lldiv_res.quot, lldiv_res.rem);
-
-        default:
-            Py_RETURN_NOTIMPLEMENTED;
-        }
-    }
-}
-
-static PyObject *
-tclobj_nb_add(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Add);
-}
-
-static PyObject *
-tclobj_nb_subtract(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Sub);
-}
-
-static PyObject *
-tclobj_nb_multiply(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Mul);
-}
-
-static PyObject *
-tclobj_nb_true_divide(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Truediv);
-}
-
-static PyObject *
-tclobj_nb_floor_divide(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Floordiv);
-}
-
-static PyObject *
-tclobj_nb_remainder(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Remainder);
-}
-
-static PyObject *
-tclobj_nb_divmod(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Divmod);
-}
-
-static PyObject *
-tclobj_nb_and(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, And);
-}
-
-static PyObject *
-tclobj_nb_or(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Or);
-}
-
-static PyObject *
-tclobj_nb_xor(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Xor);
-}
-
-static PyObject *
-tclobj_nb_lshift(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Lshift);
-}
-
-static PyObject *
-tclobj_nb_rshift(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_binop(v, w, Rshift);
-}
-
-static PyObject *
-tclobj_nb_negative(PyObject *v, enum tclobj_op operator)
-{
-    return tclobj_nb_unaryop(v, Negative);
-}
-
-static PyObject *
-tclobj_nb_positive(PyObject *v, enum tclobj_op operator)
-{
-    return tclobj_nb_unaryop(v, Positive);
-}
-
-static PyObject *
-tclobj_nb_absolute(PyObject *v, enum tclobj_op operator)
-{
-    return tclobj_nb_unaryop(v, Abs);
-}
-
-static PyObject *
-tclobj_nb_invert(PyObject *v, enum tclobj_op operator)
-{
-    return tclobj_nb_unaryop(v, Invert);
-}
-
-static PyObject *
-tclobj_nb_inplace_binop(PyObject *v, PyObject *w, enum tclobj_op operator)
-{
-    // NB same chunk of code in tclobj_binop
-    double doubleV = 0.0;
-    Tcl_WideInt wideV = 0;
-    Tcl_Interp *vInterp = NULL;
-    int vFloat = tohil_pyobj_to_number(v, &wideV, &doubleV, &vInterp);
-
-    double doubleW = 0.0;
-    Tcl_WideInt wideW = 0;
-    Tcl_Interp *wInterp = NULL;
-    int wFloat = tohil_pyobj_to_number(w, &wideW, &doubleW, &wInterp);
-
-    lldiv_t lldiv_res;
-
-    if (vFloat < 0 || wFloat < 0) {
-        if (operator== Add) {
-            Py_RETURN_NOTIMPLEMENTED;
-        }
-        Tcl_Interp *interp = (vInterp != NULL) ? vInterp : wInterp;
-        PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
+    TohilTclObj *self = (TohilTclObj *)value;
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    if (!obj)
         return NULL;
-    } else if ((vFloat == 2) || (wFloat == 2)) {
+    PyObject *n = integer_value(NULL, obj);
+    if (n || PyErr_Occurred())
+        return n;
+    double d;
+    if (Tcl_GetDoubleFromObj(allow_concat ? NULL : self->interp, obj, &d) == TCL_OK)
+        return PyFloat_FromDouble(d);
+    if (allow_concat)
         Py_RETURN_NOTIMPLEMENTED;
+    tcl_error(self->interp, PyExc_TypeError);
+    return NULL;
+}
+
+static PyObject *
+tclobj_nb_unaryop(PyObject *v, unaryfunc operation)
+{
+    PyObject *value = numeric_operand(v, 0);
+    if (!value || value == Py_NotImplemented)
+        return value;
+    PyObject *result = operation(value);
+    Py_DECREF(value);
+    return result;
+}
+
+static PyObject *
+tclobj_nb_binop(PyObject *v, PyObject *w, binaryfunc operation)
+{
+    PyObject *left = numeric_operand(v, operation == PyNumber_Add);
+    if (!left || left == Py_NotImplemented)
+        return left;
+    PyObject *right = numeric_operand(w, operation == PyNumber_Add);
+    if (!right || right == Py_NotImplemented) {
+        Py_DECREF(left);
+        return right;
     }
+    PyObject *result = operation(left, right);
+    Py_DECREF(left);
+    Py_DECREF(right);
+    return result;
+}
 
-    assert(TohilTclObj_Check(v));
-    TohilTclObj *self = (TohilTclObj *)v;
-
-    Tcl_Obj *writeObj = TohilTclObj_writable_objptr(self);
-
-    if (vFloat || wFloat) {
-        if (!wFloat) {
-            doubleW = wideW;
-        } else if (!vFloat) {
-            doubleV = wideV;
-        }
-
-        switch (operator) {
-            double mod, floordiv;
-        case Add:
-            Tcl_SetDoubleObj(writeObj, doubleV + doubleW);
-            break;
-
-        case Sub:
-            Tcl_SetDoubleObj(writeObj, doubleV - doubleW);
-            break;
-
-        case Mul:
-            Tcl_SetDoubleObj(writeObj, doubleV * doubleW);
-            break;
-
-        case Remainder:
-            if (doubleW == 0.0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            mod = fmod(doubleV, doubleW);
-            if (mod) {
-                /* ensure the remainder has the same sign as the denominator */
-                if ((doubleW < 0) != (mod < 0)) {
-                    mod += doubleW;
-                }
-            } else {
-                /* the remainder is zero, and in the presence of signed zeroes
-                 * fmod returns different results across platforms; ensure
-                 * it has the same sign as the denominator. */
-                mod = copysign(0.0, doubleW);
-            }
-            Tcl_SetDoubleObj(writeObj, mod);
-            break;
-
-        case Truediv:
-            if (doubleW == 0.0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            Tcl_SetDoubleObj(writeObj, doubleV / doubleW);
-            break;
-
-        case Floordiv:
-            if (doubleW == 0.0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            _float_div_mod(doubleV, doubleW, &floordiv, &mod);
-            Tcl_SetDoubleObj(writeObj, floordiv);
-            break;
-
-        default:
-            Py_RETURN_NOTIMPLEMENTED;
-        }
-    } else {
-        switch (operator) {
-        case Add:
-            Tcl_SetWideIntObj(writeObj, wideV + wideW);
-            break;
-
-        case Sub:
-            Tcl_SetWideIntObj(writeObj, wideV - wideW);
-            break;
-
-        case Mul:
-            Tcl_SetWideIntObj(writeObj, wideV * wideW);
-            break;
-
-        case And:
-            Tcl_SetWideIntObj(writeObj, wideV & wideW);
-            break;
-
-        case Or:
-            Tcl_SetWideIntObj(writeObj, wideV | wideW);
-            break;
-
-        case Xor:
-            Tcl_SetWideIntObj(writeObj, wideV ^ wideW);
-            break;
-
-        case Lshift:
-            Tcl_SetWideIntObj(writeObj, wideV << wideW);
-            break;
-
-        case Rshift:
-            Tcl_SetWideIntObj(writeObj, wideV >> wideW);
-            break;
-
-        case Truediv:
-            if (wideW == 0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            Tcl_SetDoubleObj(writeObj, (double)wideV / (double)wideW);
-            break;
-
-        case Floordiv:
-            if (wideW == 0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            lldiv_res = lldiv(wideV, wideW);
-            if (lldiv_res.rem != 0 && ((wideV < 0) ^ (wideW < 0))) {
-                lldiv_res.quot--;
-            }
-            Tcl_SetWideIntObj(writeObj, lldiv_res.quot);
-            break;
-
-        case Remainder:
-            if (wideW == 0) {
-                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
-                return NULL;
-            }
-            Tcl_SetWideIntObj(writeObj, ((wideV % wideW) + wideW) % wideW);
-            break;
-
-        default:
-            Py_RETURN_NOTIMPLEMENTED;
-        }
-    }
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
+static PyObject *
+tclobj_nb_inplace_binop(PyObject *v, PyObject *w, binaryfunc operation)
+{
+    PyObject *result = tclobj_nb_binop(v, w, operation);
+    if (!result || result == Py_NotImplemented)
+        return result;
+    int rc = replace_value((TohilTclObj *)v, result);
+    Py_DECREF(result);
+    if (rc < 0)
         return NULL;
-
     Py_INCREF(v);
     return v;
 }
 
 static PyObject *
+tclobj_nb_negative(PyObject *v)
+{
+    return tclobj_nb_unaryop(v, PyNumber_Negative);
+}
+
+static PyObject *
+tclobj_nb_positive(PyObject *v)
+{
+    return tclobj_nb_unaryop(v, PyNumber_Positive);
+}
+
+static PyObject *
+tclobj_nb_absolute(PyObject *v)
+{
+    return tclobj_nb_unaryop(v, PyNumber_Absolute);
+}
+
+static PyObject *
+tclobj_nb_invert(PyObject *v)
+{
+    return tclobj_nb_unaryop(v, PyNumber_Invert);
+}
+
+static PyObject *
+tclobj_nb_add(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Add);
+}
+
+static PyObject *
 tclobj_nb_inplace_add(PyObject *v, PyObject *w)
 {
-    return tclobj_nb_inplace_binop(v, w, Add);
+    return tclobj_nb_inplace_binop(v, w, PyNumber_Add);
+}
+
+static PyObject *
+tclobj_nb_subtract(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Subtract);
 }
 
 static PyObject *
 tclobj_nb_inplace_subtract(PyObject *v, PyObject *w)
 {
-    return tclobj_nb_inplace_binop(v, w, Sub);
+    return tclobj_nb_inplace_binop(v, w, PyNumber_Subtract);
+}
+
+static PyObject *
+tclobj_nb_multiply(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Multiply);
 }
 
 static PyObject *
 tclobj_nb_inplace_multiply(PyObject *v, PyObject *w)
 {
-    return tclobj_nb_inplace_binop(v, w, Mul);
+    return tclobj_nb_inplace_binop(v, w, PyNumber_Multiply);
 }
 
 static PyObject *
-tclobj_nb_inplace_remainder(PyObject *v, PyObject *w)
+tclobj_nb_true_divide(PyObject *v, PyObject *w)
 {
-    return tclobj_nb_inplace_binop(v, w, Remainder);
-}
-
-static PyObject *
-tclobj_nb_inplace_and(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_inplace_binop(v, w, And);
-}
-
-static PyObject *
-tclobj_nb_inplace_or(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_inplace_binop(v, w, Or);
-}
-
-static PyObject *
-tclobj_nb_inplace_xor(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_inplace_binop(v, w, Xor);
-}
-
-static PyObject *
-tclobj_nb_inplace_lshift(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_inplace_binop(v, w, Lshift);
-}
-
-static PyObject *
-tclobj_nb_inplace_rshift(PyObject *v, PyObject *w)
-{
-    return tclobj_nb_inplace_binop(v, w, Rshift);
+    return tclobj_nb_binop(v, w, PyNumber_TrueDivide);
 }
 
 static PyObject *
 tclobj_nb_inplace_true_divide(PyObject *v, PyObject *w)
 {
-    return tclobj_nb_inplace_binop(v, w, Truediv);
+    return tclobj_nb_inplace_binop(v, w, PyNumber_TrueDivide);
+}
+
+static PyObject *
+tclobj_nb_floor_divide(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_FloorDivide);
+}
+
+static PyObject *
+tclobj_nb_inplace_floor_divide(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_inplace_binop(v, w, PyNumber_FloorDivide);
+}
+
+static PyObject *
+tclobj_nb_remainder(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Remainder);
+}
+
+static PyObject *
+tclobj_nb_inplace_remainder(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_inplace_binop(v, w, PyNumber_Remainder);
+}
+
+static PyObject *
+tclobj_nb_divmod(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Divmod);
+}
+
+static PyObject *
+tclobj_nb_and(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_And);
+}
+
+static PyObject *
+tclobj_nb_inplace_and(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_inplace_binop(v, w, PyNumber_And);
+}
+
+static PyObject *
+tclobj_nb_or(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Or);
+}
+
+static PyObject *
+tclobj_nb_inplace_or(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_inplace_binop(v, w, PyNumber_Or);
+}
+
+static PyObject *
+tclobj_nb_xor(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Xor);
+}
+
+static PyObject *
+tclobj_nb_inplace_xor(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_inplace_binop(v, w, PyNumber_Xor);
+}
+
+static PyObject *
+tclobj_nb_lshift(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Lshift);
+}
+
+static PyObject *
+tclobj_nb_inplace_lshift(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_inplace_binop(v, w, PyNumber_Lshift);
+}
+
+static PyObject *
+tclobj_nb_rshift(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_binop(v, w, PyNumber_Rshift);
+}
+
+static PyObject *
+tclobj_nb_inplace_rshift(PyObject *v, PyObject *w)
+{
+    return tclobj_nb_inplace_binop(v, w, PyNumber_Rshift);
 }
 
 static PyNumberMethods tclobj_as_number = {
@@ -3469,6 +2278,7 @@ static PyNumberMethods tclobj_as_number = {
     .nb_inplace_or = tclobj_nb_inplace_or,
     .nb_inplace_xor = tclobj_nb_inplace_xor,
     .nb_inplace_true_divide = tclobj_nb_inplace_true_divide,
+    .nb_inplace_floor_divide = tclobj_nb_inplace_floor_divide,
 };
 
 //
@@ -3546,7 +2356,10 @@ static PyTypeObject TohilTclObjType = {
     .tp_doc = "Tcl Object",
     .tp_basicsize = sizeof(TohilTclObj),
     .tp_itemsize = 0,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)TohilTclObj_traverse,
+    .tp_clear = (inquiry)TohilTclObj_clear_refs,
+    .tp_free = PyObject_GC_Del,
     .tp_new = TohilTclObj_new,
     .tp_init = (initproc)TohilTclObj_init,
     .tp_dealloc = (destructor)TohilTclObj_dealloc,
@@ -3591,6 +2404,7 @@ TohilTclDict_FromTclObj(Tcl_Interp *interp, Tcl_Obj *obj)
     TohilTclObj *self = (TohilTclObj *)TohilTclDictType.tp_alloc(&TohilTclDictType, 0);
     if (self != NULL) {
         self->interp = interp;
+        self->owner = interp_owner(interp);
         self->tclobj = obj;
         Tcl_IncrRefCount(obj);
         self->tclvar = NULL;
@@ -3598,64 +2412,74 @@ TohilTclDict_FromTclObj(Tcl_Interp *interp, Tcl_Obj *obj)
     return (PyObject *)self;
 }
 
-//
-// td - tcl dict stuff
-//
+// Convert all keys before looking up the dictionary. Key conversion may
+// execute Python and modify the source list or the bound variable.
+static void
+release_vector(Tcl_Obj **items, Tcl_Size count)
+{
+    for (Tcl_Size i = 0; i < count; i++)
+        release_obj(items[i]);
+    PyMem_Free(items);
+}
 
-//
-// td_locate(key) - do a dict get on the tclobj object using
-//   either a list of keys or a singleton key, and return
-//   the target value object.
-//
-//   internal routine used by td_get and td_exists
-//
+static Tcl_Obj **
+object_vector(Tcl_Interp *interp, PyObject *tuple, Tcl_Size *count)
+{
+    Py_ssize_t n = PyTuple_GET_SIZE(tuple);
+    if (!n || n > TCL_SIZE_MAX) {
+        if (!n)
+            PyErr_SetString(PyExc_ValueError, "dictionary key path cannot be empty");
+        else
+            PyErr_SetString(PyExc_OverflowError, "too many Tcl arguments");
+        return NULL;
+    }
+    Tcl_Obj **items = PyMem_New(Tcl_Obj *, n);
+    if (!items) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    *count = (Tcl_Size)n;
+    for (Tcl_Size i = 0; i < *count; i++) {
+        items[i] = pyObjToTcl(interp, PyTuple_GET_ITEM(tuple, i));
+        if (!items[i]) {
+            release_vector(items, i);
+            return NULL;
+        }
+    }
+    return items;
+}
+
+static Tcl_Obj **
+dict_keys(Tcl_Interp *interp, PyObject *keys, Tcl_Size *count)
+{
+    PyObject *tuple = PyList_Check(keys) ? PyList_AsTuple(keys) : PyTuple_Pack(1, keys);
+    if (!tuple)
+        return NULL;
+    Tcl_Obj **items = object_vector(interp, tuple, count);
+    Py_DECREF(tuple);
+    return items;
+}
+
+// Return a borrowed value. NULL without an exception means a missing key.
 static Tcl_Obj *
 TohilTclDict_td_locate(TohilTclObj *self, PyObject *keys)
 {
-    // printf("TohilTclDict_td_locate\n");
-    Tcl_Obj *keyObj = NULL;
-    Tcl_Obj *valueObj = NULL;
-
-    Tcl_Obj *selfobj = TohilTclObj_objptr(self);
-    if (selfobj == NULL)
+    Tcl_Size count;
+    Tcl_Obj **items = dict_keys(self->interp, keys, &count);
+    if (!items)
         return NULL;
-
-    if (PyList_Check(keys)) {
-        int i;
-        Tcl_Obj *dictPtrObj = selfobj;
-        Py_ssize_t nKeys = PyList_GET_SIZE(keys);
-
-        for (i = 0; i < nKeys; i++) {
-            PyObject *keyPyObj = PyList_GET_ITEM(keys, i);
-            keyObj = pyObjToTcl(self->interp, keyPyObj);
-
-            if (Tcl_DictObjGet(self->interp, dictPtrObj, keyObj, &valueObj) == TCL_ERROR) {
-                Tcl_DecrRefCount(keyObj);
-                PyErr_SetString(PyExc_TypeError, "tclobj contents cannot be converted into a td");
-                return NULL;
-            }
-            if (valueObj == NULL) {
-                Tcl_DecrRefCount(keyObj);
-                return NULL;
-            }
-            dictPtrObj = valueObj;
-            Tcl_DecrRefCount(keyObj);
+    Tcl_Obj *obj = TohilTclObj_objptr(self);
+    for (Tcl_Size i = 0; obj && i < count; i++) {
+        Tcl_Obj *next = NULL;
+        if (Tcl_DictObjGet(self->interp, obj, items[i], &next) != TCL_OK) {
+            tcl_error(self->interp, PyExc_TypeError);
+            obj = NULL;
+            break;
         }
-
-        // at this point if there's been no error valueObj has our guy
-    } else {
-        // it's a singleton
-        Tcl_Obj *keyObj = pyObjToTcl(self->interp, keys);
-
-        if (Tcl_DictObjGet(NULL, selfobj, keyObj, &valueObj) == TCL_ERROR) {
-            Tcl_DecrRefCount(keyObj);
-            PyErr_SetString(PyExc_TypeError, "tclobj contents cannot be converted into a td");
-            return NULL;
-        }
-        Tcl_DecrRefCount(keyObj);
+        obj = next;
     }
-
-    return valueObj;
+    release_vector(items, count);
+    return obj;
 }
 
 //
@@ -3675,6 +2499,8 @@ TohilTclDict_td_get(TohilTclObj *self, PyObject *args, PyObject *kwargs)
 
     Tcl_Obj *valueObj = TohilTclDict_td_locate(self, keys);
     if (valueObj == NULL) {
+        if (PyErr_Occurred())
+            return NULL;
         if (pDefault != NULL) {
             if (to == NULL) {
                 // not there but they provided a default,
@@ -3682,7 +2508,7 @@ TohilTclDict_td_get(TohilTclObj *self, PyObject *args, PyObject *kwargs)
                 Py_INCREF(pDefault);
                 return pDefault;
             } else {
-                valueObj = pyObjToTcl(self->interp, pDefault);
+                return convert_python_value(self->interp, pDefault, to);
             }
         } else {
             // not there, no default.  it's an error.
@@ -3711,127 +2537,39 @@ TohilTclDict_subscript(TohilTclObj *self, PyObject *keys)
     // printf("TohilTclDict_subscript\n");
     Tcl_Obj *valueObj = TohilTclDict_td_locate(self, keys);
     if (valueObj == NULL) {
-        // not there, no default.  it's an error.
-        // this is clean and the way python does it.
-        PyErr_SetObject(PyExc_KeyError, keys);
+        if (!PyErr_Occurred())
+            PyErr_SetObject(PyExc_KeyError, keys);
         return NULL;
     }
 
     return tohil_python_return(self->interp, TCL_OK, self->to, valueObj);
 }
 
-//
-// TohilTclDict_delitem - removes an item from the tcldict.  if
-//   keys is a python list, treats tcl dict as a hierarchy of
-//   tcl dicts.
-//
-static int
-TohilTclDict_delitem(TohilTclObj *self, PyObject *keys)
-{
-    Tcl_Obj *writeObj = NULL;
-    if (PyList_Check(keys)) {
-        int objc = 0;
-        Tcl_Obj **objv = NULL;
-
-        // build up a tcl objv of the keys
-        pyListToTclObjv(self->interp, (PyListObject *)keys, &objc, &objv);
-
-        // we are about to try to modify the object, so if it's shared we need to copy
-        Tcl_Obj *writeObj = TohilTclObj_objptr_for_write(self);
-        if (writeObj == NULL)
-            return -1;
-
-        int status = (Tcl_DictObjRemoveKeyList(self->interp, writeObj, objc, objv));
-
-        // tear down the objv of the keys we created
-        pyListToObjv_teardown(objc, objv);
-
-        if (status == TCL_ERROR) {
-            PyErr_SetString(PyExc_KeyError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-            return -1;
-        }
-    } else {
-        Tcl_Obj *keyObj = _pyObjToTcl(self->interp, keys);
-
-        if (keyObj == NULL) {
-            PyErr_SetString(PyExc_RuntimeError, "unable to fashion argument into a string to be used as a dictionary key");
-            return -1;
-        }
-
-        // we are about to try to modify the object, so if it's shared we need to copy
-        writeObj = TohilTclObj_writable_objptr(self);
-        if (writeObj == NULL)
-            return -1;
-
-        if (Tcl_DictObjRemove(NULL, writeObj, keyObj) == TCL_ERROR) {
-            Tcl_DecrRefCount(keyObj);
-            PyErr_SetString(PyExc_TypeError, "tclobj contents cannot be converted into a td");
-            return -1;
-        }
-        Tcl_DecrRefCount(keyObj);
-    }
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
-        return -1;
-    return 0;
-}
-
-//
-// self.setitem(keys, value) - translates python value object to
-//   tcl and sets it in the tcldict.  if keys is a python list,
-//   treats it as a hierarchy of dictionaries.
-//
 static int
 TohilTclDict_setitem(TohilTclObj *self, PyObject *keys, PyObject *pValue)
 {
-    Tcl_Obj *valueObj = pyObjToTcl(self->interp, pValue);
-
-    // we are about to try to modify the object, so if it's shared we need to copy
-    TohilTclObj_dup_if_shared(self);
-
-    Tcl_Obj *writeObj = TohilTclObj_objptr_for_write(self);
-    if (writeObj == NULL)
+    Tcl_Size count;
+    Tcl_Obj **items = dict_keys(self->interp, keys, &count);
+    if (!items)
         return -1;
-
-    if (PyList_Check(keys)) {
-        int objc;
-        Tcl_Obj **objv;
-
-        // build up a tcl objv of the keys
-        pyListToTclObjv(self->interp, (PyListObject *)keys, &objc, &objv);
-
-        int status = (Tcl_DictObjPutKeyList(self->interp, writeObj, objc, objv, valueObj));
-
-        // tear down the objv of the keys we created
-        pyListToObjv_teardown(objc, objv);
-
-        if (status == TCL_ERROR) {
-            Tcl_DecrRefCount(valueObj);
-            PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(self->interp)));
-            return -1;
+    Tcl_Obj *value = pValue ? pyObjToTcl(self->interp, pValue) : NULL;
+    Tcl_Obj *dict = pValue && !value ? NULL : begin_write(self);
+    int rc = -1;
+    if (dict) {
+        int status;
+        if (count == 1) {
+            status = value ? Tcl_DictObjPut(self->interp, dict, items[0], value)
+                           : Tcl_DictObjRemove(self->interp, dict, items[0]);
+        } else {
+            status = value ? Tcl_DictObjPutKeyList(self->interp, dict, count, items, value)
+                           : Tcl_DictObjRemoveKeyList(self->interp, dict, count, items);
         }
-    } else {
-        Tcl_Obj *keyObj = _pyObjToTcl(self->interp, keys);
-
-        if (keyObj == NULL) {
-            PyErr_SetString(PyExc_RuntimeError, "unable to fashion argument into a string to be used as a dictionary key");
-            return -1;
-        }
-
-        if (Tcl_DictObjPut(self->interp, writeObj, keyObj, valueObj) == TCL_ERROR) {
-            Tcl_DecrRefCount(keyObj);
-            Tcl_DecrRefCount(valueObj);
-            PyErr_SetString(PyExc_TypeError, "tclobj contents cannot be converted into a td");
-            return -1;
-        }
-        // something about this is a crash
-        // Tcl_DecrRefCount(keyObj);
-        // Tcl_DecrRefCount(valueObj);
+        PyObject *error = count == 1 ? PyExc_TypeError : (value ? PyExc_RuntimeError : PyExc_KeyError);
+        rc = finish_write(self, dict, status, error);
     }
-
-    if (TohilTclObj_possibly_stuff_var(self, writeObj) < 0)
-        return -1;
-    return 0;
+    release_obj(value);
+    release_vector(items, count);
+    return rc;
 }
 
 //
@@ -3870,11 +2608,7 @@ TohilTclDict_td_set(TohilTclObj *self, PyObject *args, PyObject *kwargs)
 static int
 TohilTclDict_ass_sub(TohilTclObj *self, PyObject *key, PyObject *val)
 {
-    if (val == NULL) {
-        return TohilTclDict_delitem(self, key);
-    } else {
-        return TohilTclDict_setitem(self, key, val);
-    }
+    return TohilTclDict_setitem(self, key, val);
 }
 
 //
@@ -3896,20 +2630,6 @@ TohilTclDict_length(TohilTclObj *self)
     return -1;
 }
 
-//
-// TohilTclDict_size() - return a python object containing the dict size
-//   of a python tcldict's tcl object.
-//   returns null i.e. exception thrown if tcl object isn't a proper tcl dict.
-//
-static PyObject *
-TohilTclDict_size(TohilTclObj *self, PyObject *Py_UNUSED(ignored))
-{
-    int length = TohilTclDict_length(self);
-    if (length < 0) {
-        return NULL;
-    }
-    return PyLong_FromLong(length);
-}
 
 //
 // TohilTclDictIter_new() - returns a tcldict iterator object that can
@@ -3930,7 +2650,13 @@ TohilTclDictIter_new(TohilTclObj *self, PyTypeObject *itertype)
         return NULL;
     }
 
-    Tohil_TD_IterObj *pIter = (Tohil_TD_IterObj *)PyObject_New(Tohil_TD_IterObj, itertype);
+    retain_obj(selfobj);
+    Tohil_TD_IterObj *pIter = PyObject_GC_New(Tohil_TD_IterObj, itertype);
+    if (!pIter) {
+        release_obj(selfobj);
+        return NULL;
+    }
+    pIter->owner = interp_owner(self->interp);
 
     pIter->interp = self->interp;
     pIter->started = 0;
@@ -3941,8 +2667,7 @@ TohilTclDictIter_new(TohilTclObj *self, PyTypeObject *itertype)
     memset((void *)&pIter->search, 0, sizeof(Tcl_DictSearch));
 
     pIter->dictObj = selfobj;
-    Tcl_IncrRefCount(pIter->dictObj);
-
+    PyObject_GC_Track(pIter);
     return (PyObject *)pIter;
 }
 
@@ -4007,10 +2732,8 @@ PyDoc_STRVAR(values__doc__, "D.values() -> an object providing a view on D's val
 static PyMethodDef TohilTclDict_methods[] = {
     {"__getitem__", (PyCFunction)(void (*)(void))TohilTclDict_subscript, METH_O | METH_COEXIST, "x.__getitem__(y) <==> x[y]"},
     {"get", (PyCFunction)TohilTclDict_td_get, METH_VARARGS | METH_KEYWORDS, "get from tcl dict"},
-    // NB i don't know if this __len__ thing works -- python might
-    // be doing something gross to get the len of the dict, like
-    // enumerating the elements
-    {"__len__", (PyCFunction)TohilTclDict_size, METH_VARARGS | METH_KEYWORDS, "get length of tcl dict"},
+
+
     {"keys", (PyCFunction)TohilTclDict_keys_new, METH_NOARGS, keys__doc__},
     {"items", (PyCFunction)TohilTclDict_items_new, METH_NOARGS, items__doc__},
     {"values", (PyCFunction)TohilTclDict_values_new, METH_NOARGS, values__doc__},
@@ -4031,7 +2754,10 @@ static PyTypeObject TohilTclDictType = {
     .tp_doc = "Tcl TD tcldict Object",
     .tp_basicsize = sizeof(TohilTclObj),
     .tp_itemsize = 0,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
+    .tp_traverse = (traverseproc)TohilTclObj_traverse,
+    .tp_clear = (inquiry)TohilTclObj_clear_refs,
+    .tp_free = PyObject_GC_Del,
     .tp_new = TohilTclObj_new,
     .tp_init = (initproc)TohilTclObj_init,
     .tp_dealloc = (destructor)TohilTclObj_dealloc,
@@ -4051,164 +2777,89 @@ static PyTypeObject TohilTclDictType = {
 //
 //
 
-// tohil_python_return - you call this routine when you have a tcl object
-//   that you want to turn into a python object.  usually you call it when
-//   you are returning from a C function called from python, but it is
-//   used repeatedly in TohilTclObj_slice to prepare a list of python objects
-//   converted from tcl objects.
-//
-//   this code is called  a lot.  it also can return tcl errors, and it
-//   can convert the tcl object to a specific python type if the "to" type
-//   is not null.  (If null the conversion type defaults to str.)
-//
-// NB these strcmps could be replaced by more efficient direct
-// address comparisons if you grabbed the addresses of the type objects
-// we are insterested in compared to them
-//
+// Borrow resultObj and to for the duration of the conversion. A converter
+// may reenter Tcl, replace the interpreter result, or mutate its wrapper.
 static PyObject *
-tohil_python_return(Tcl_Interp *interp, int tcl_result, PyObject *toType, Tcl_Obj *resultObj)
+python_value(Tcl_Interp *interp, PyObject *to, Tcl_Obj *obj)
 {
-    const char *toString = NULL;
-    PyTypeObject *pt = NULL;
-
-    if (PyErr_Occurred() != NULL) {
-        // printf("tohil_python_return invoked with a python error already present\n");
-        // return NULL;
+    if (!to || to == (PyObject *)&TohilTclObjType)
+        return TohilTclObj_FromTclObj(interp, obj);
+    if (to == (PyObject *)&TohilTclDictType)
+        return TohilTclDict_FromTclObj(interp, obj);
+    if (to == (PyObject *)&PyUnicode_Type)
+        return tcl_string(interp, obj);
+    if (to == (PyObject *)&PyLong_Type) {
+        PyObject *value = integer_value(interp, obj);
+        if (!value && !PyErr_Occurred())
+            tcl_error(interp, PyExc_ValueError);
+        return value;
     }
-
-    if (tcl_result == TCL_ERROR) {
-        // dig out tcl error information and create a tohil tcldict containing it
-        // (Tcl_GetReturnOptions returns a tcl dict object)
-        Tcl_Obj *returnOptionsObj = Tcl_GetReturnOptions(interp, tcl_result);
-
-        // the tcl errorstack is big and replicates a lot of stuff,
-        // just get rid of it.  if you want it, put this back in.
-        Tcl_Obj *keyObj = Tcl_NewStringObj("-errorstack", -1);
-        Tcl_DictObjRemove(NULL, returnOptionsObj, keyObj);
-        Tcl_DecrRefCount(keyObj);
-
-        PyObject *pReturnOptionsObj = TohilTclDict_FromTclObj(interp, returnOptionsObj);
-
-        // construct a two-element tuple comprising the interpreter result
-        // and the tcldict containing the info grabbed from tcl
-        PyObject *pRetTuple = PyTuple_New(2);
-        Tcl_Size tclStringSize;
-        char *tclString;
-        tclString = Tcl_GetStringFromObj(resultObj, &tclStringSize);
-        PyTuple_SET_ITEM(pRetTuple, 0, Py_BuildValue("s#", tclString, tclStringSize));
-        PyTuple_SET_ITEM(pRetTuple, 1, pReturnOptionsObj);
-
-        // borrowed ref, do not decrement
-        PyObject *m = PyImport_AddModule("tohil");
-        assert(m != NULL);
-        PyObject *error_class = PyObject_GetAttrString(m, "TclError");
-        if (error_class == NULL || !PyCallable_Check(error_class)) {
-            Py_XDECREF(error_class);
-            Py_DECREF(m);
-            return NULL;
-        }
-
-        // ...and set the python error object to
-        // TclError(interp_result_string, tcldict_object)
-        PyErr_SetObject(error_class, pRetTuple);
+    if (to == (PyObject *)&PyBool_Type) {
+        int b;
+        if (Tcl_GetBooleanFromObj(interp, obj, &b) == TCL_OK)
+            return PyBool_FromLong(b);
+        tcl_error(interp, PyExc_ValueError);
         return NULL;
     }
-
-    if (toType != NULL) {
-        if (!tohil_check_toType(toType))
-            return NULL;
-
-        // toType/pt is a borrowed reference; do not decrement its reference count
-        pt = (PyTypeObject *)toType;
-        toString = pt->tp_name;
-    }
-    // printf("tohil_python_return called: tcl result %d, to=%s, resulObj '%s'\n", tcl_result, toString, Tcl_GetString(resultObj));
-
-    if (toType == NULL || STREQU(toString, "tohil.tclobj")) {
-        return TohilTclObj_FromTclObj(interp, resultObj);
-    }
-
-    if (STREQU(toString, "str")) {
-        Tcl_Size tclStringSize;
-        char *tclString;
-        int utf8len;
-        char *utf8string;
-
-        tclString = Tcl_GetStringFromObj(resultObj, &tclStringSize);
-        if (tohil_TclToUTF8(interp, tclString, tclStringSize, &utf8string, &utf8len) != TCL_OK) {
-            PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-            return NULL;
-        }
-        PyObject *pObj = Py_BuildValue("s#", utf8string, utf8len);
-        ckfree(utf8string);
-        return pObj;
-    }
-
-    if (STREQU(toString, "int")) {
-        Tcl_WideInt wideValue;
-
-        if (Tcl_GetWideIntFromObj(interp, resultObj, &wideValue) == TCL_OK) {
-            return PyLong_FromLongLong(wideValue);
-        }
-        PyErr_SetString(PyExc_ValueError, Tcl_GetString(Tcl_GetObjResult(interp)));
+    if (to == (PyObject *)&PyFloat_Type) {
+        double d;
+        if (Tcl_GetDoubleFromObj(interp, obj, &d) == TCL_OK)
+            return PyFloat_FromDouble(d);
+        tcl_error(interp, PyExc_ValueError);
         return NULL;
     }
-
-    if (STREQU(toString, "bool")) {
-        int boolValue;
-
-        if (Tcl_GetBooleanFromObj(interp, resultObj, &boolValue) == TCL_OK) {
-            PyObject *p = (boolValue ? Py_True : Py_False);
-            Py_INCREF(p);
-            return p;
-        }
-        PyErr_SetString(PyExc_ValueError, Tcl_GetString(Tcl_GetObjResult(interp)));
+    if (to == (PyObject *)&PyList_Type || to == (PyObject *)&PyTuple_Type ||
+        to == (PyObject *)&PyDict_Type || to == (PyObject *)&PySet_Type)
+        return tcl_list_to_python(interp, obj, to, 0);
+    if (!tohil_check_toType(to))
         return NULL;
-    }
-
-    if (STREQU(toString, "float")) {
-        double doubleValue;
-
-        if (Tcl_GetDoubleFromObj(interp, resultObj, &doubleValue) == TCL_OK) {
-            return PyFloat_FromDouble(doubleValue);
-        }
-        PyErr_SetString(PyExc_ValueError, Tcl_GetString(Tcl_GetObjResult(interp)));
+    PyObject *wrapper = TohilTclObj_FromTclObj(interp, obj);
+    if (!wrapper)
         return NULL;
-    }
+    PyObject *result = PyObject_CallFunctionObjArgs(to, wrapper, NULL);
+    Py_DECREF(wrapper);
+    return result;
+}
 
-    if (STREQU(toString, "tohil.tcldict")) {
-        return TohilTclDict_FromTclObj(interp, resultObj);
+static void
+raise_tcl_error(Tcl_Interp *interp, Tcl_Obj *obj)
+{
+    Tcl_Obj *options = retain_obj(Tcl_GetReturnOptions(interp, TCL_ERROR));
+    Tcl_Obj *key = retain_obj(Tcl_NewStringObj("-errorstack", -1));
+    Tcl_DictObjRemove(NULL, options, key);
+    release_obj(key);
+    PyObject *dict = TohilTclDict_FromTclObj(interp, options);
+    release_obj(options);
+    if (!dict)
+        return;
+    PyObject *message = tcl_string(interp, obj);
+    PyObject *args = message ? PyTuple_Pack(2, message, dict) : NULL;
+    Py_XDECREF(message);
+    Py_DECREF(dict);
+    if (!args)
+        return;
+    PyObject *module = PyImport_AddModule("tohil"); // borrowed
+    PyObject *type = module ? PyObject_GetAttrString(module, "TclError") : NULL;
+    if (type) {
+        PyErr_SetObject(type, args);
+        Py_DECREF(type);
     }
+    Py_DECREF(args);
+}
 
-    if (STREQU(toString, "list")) {
-        return tclListObjToPyListObject(interp, resultObj);
-    }
-
-    if (STREQU(toString, "set")) {
-        return tclListObjToPySetObject(interp, resultObj);
-    }
-
-    if (STREQU(toString, "dict")) {
-        // return tclListObjToPyDictObject(interp, resultObj);
-        return tclListObjToPyDictTclObjects(interp, resultObj);
-    }
-
-    if (STREQU(toString, "tuple")) {
-        return tclListObjToPyTupleObject(interp, resultObj);
-    }
-
-    if (PyCallable_Check(toType)) {
-        PyObject *result_tclobj = TohilTclObj_FromTclObj(interp, resultObj);
-        if (result_tclobj == NULL)
-            return NULL;
-        PyObject *callResult = PyObject_CallFunctionObjArgs(toType, result_tclobj, NULL);
-        Py_DECREF(result_tclobj);
-        return callResult;
-    }
-
-    PyErr_SetString(PyExc_TypeError, "'to' conversion type must be str, int, bool, float, list, set, dict, tuple, tohil.tclobj, tohil.tcldict, or a "
-                                     "callble python function taking a tclobj argument and returning something");
-    return NULL;
+static PyObject *
+tohil_python_return(Tcl_Interp *interp, int status, PyObject *to, Tcl_Obj *obj)
+{
+    retain_obj(obj);
+    Py_XINCREF(to);
+    PyObject *result = NULL;
+    if (status == TCL_ERROR)
+        raise_tcl_error(interp, obj);
+    else
+        result = python_value(interp, to, obj);
+    Py_XDECREF(to);
+    release_obj(obj);
+    return result;
 }
 
 //
@@ -4242,24 +2893,23 @@ static PyObject *
 tohil_expr(PyObject *m, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"expression", "to", NULL};
-    char *utf8expression = NULL;
-    PyObject *to = NULL;
+    PyObject *expression, *to = NULL;
     Tcl_Interp *interp = tohilstate(m)->interp;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|$O", kwlist, &utf8expression, &to))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "U|$O", kwlist, &expression, &to))
         return NULL;
-
-    Tcl_DString ds;
-    char *expression = tohil_UTF8ToTclDString(interp, utf8expression, -1, &ds);
-
-    Tcl_Obj *resultObj = NULL;
-    if (Tcl_ExprObj(interp, Tcl_NewStringObj(expression, -1), &resultObj) == TCL_ERROR) {
-        char *errMsg = Tcl_GetString(Tcl_GetObjResult(interp));
-        PyErr_SetString(PyExc_RuntimeError, errMsg);
+    Tcl_Obj *input = python_string(interp, expression);
+    if (!input)
+        return NULL;
+    Tcl_Obj *value = NULL;
+    int status = Tcl_ExprObj(interp, input, &value);
+    release_obj(input);
+    if (status != TCL_OK) {
+        tcl_error(interp, PyExc_RuntimeError);
         return NULL;
     }
-
-    return tohil_python_return(interp, TCL_OK, to, resultObj);
+    PyObject *result = tohil_python_return(interp, TCL_OK, to, value);
+    release_obj(value); // Tcl_ExprObj hands the caller one reference
+    return result;
 }
 
 //
@@ -4277,12 +2927,7 @@ tohil_convert(PyObject *m, PyObject *args, PyObject *kwargs)
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|$O", kwlist, &pyInputObject, &to))
         return NULL;
 
-    Tcl_Obj *interimObj = pyObjToTcl(interp, pyInputObject);
-    if (interimObj == NULL) {
-        return NULL;
-    }
-
-    return tohil_python_return(interp, TCL_OK, to, interimObj);
+    return convert_python_value(interp, pyInputObject, to);
 }
 
 //
@@ -4292,47 +2937,25 @@ static PyObject *
 tohil_getvar(PyObject *m, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"var", "to", "default", NULL};
-    char *var = NULL;
-    PyObject *to = NULL;
-    PyObject *defaultPyObj = NULL;
-    Tcl_Obj *obj = NULL;
+    PyObject *var, *to = NULL, *fallback = NULL;
     Tcl_Interp *interp = tohilstate(m)->interp;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|$OO", kwlist, &var, &to, &defaultPyObj)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "U|$OO", kwlist, &var, &to, &fallback))
+        return NULL;
+    Tcl_Obj *name = variable_name(interp, var);
+    if (!name)
+        return NULL;
+    Tcl_Obj *obj = Tcl_ObjGetVar2(interp, name, NULL, fallback ? 0 : TCL_LEAVE_ERR_MSG);
+    release_obj(name);
+    if (obj)
+        return tohil_python_return(interp, TCL_OK, to, obj);
+    if (!fallback) {
+        tcl_error(interp, PyExc_NameError);
         return NULL;
     }
-
-    if (defaultPyObj == NULL) {
-        // a default wasn't specified, it's an error if the var or array
-        // element doesn't exist
-        obj = Tcl_GetVar2Ex(interp, var, NULL, (TCL_LEAVE_ERR_MSG));
-
-        if (obj == NULL) {
-            PyErr_SetString(PyExc_NameError, Tcl_GetString(Tcl_GetObjResult(interp)));
-            return NULL;
-        }
-    } else {
-        // a default was specified, it's not an error if the var or array
-        // element doesn't exist, we simply return the default value
-        obj = Tcl_GetVar2Ex(interp, var, NULL, 0);
-        if (obj == NULL) {
-            // not there but they provided a default
-            if (to == NULL) {
-                // they didn't provide a to= conversion,
-                // give them their default as is
-                Py_INCREF(defaultPyObj);
-                return defaultPyObj;
-            } else {
-                // they provided a to= conversion, run
-                // their python through that and return it.
-                obj = pyObjToTcl(interp, defaultPyObj);
-            }
-        }
-    }
-
-    // the var or array element exists in tcl, return the value to python,
-    // possibly to a specific datatype
-    return tohil_python_return(interp, TCL_OK, to, obj);
+    if (to)
+        return convert_python_value(interp, fallback, to);
+    Py_INCREF(fallback);
+    return fallback;
 }
 
 //
@@ -4342,42 +2965,49 @@ static PyObject *
 tohil_exists(PyObject *m, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"var", NULL};
-    char *var = NULL;
+    PyObject *var;
     Tcl_Interp *interp = tohilstate(m)->interp;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|$", kwlist, &var))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "U", kwlist, &var))
         return NULL;
-
-    Tcl_Obj *obj = Tcl_GetVar2Ex(interp, var, NULL, 0);
-
-    PyObject *p = (obj == NULL ? Py_False : Py_True);
-    Py_INCREF(p);
-    return p;
+    Tcl_Obj *name = variable_name(interp, var);
+    if (!name)
+        return NULL;
+    int exists = Tcl_ObjGetVar2(interp, name, NULL, 0) != NULL;
+    release_obj(name);
+    return PyBool_FromLong(exists);
 }
 
 //
 // tohil.setvar - set a variable or array element in tcl from python
 //
+static int
+set_variable(Tcl_Interp *interp, Tcl_Obj *name, PyObject *value)
+{
+    Tcl_Obj *obj = pyObjToTcl(interp, value);
+    if (!obj)
+        return -1;
+    int ok = Tcl_ObjSetVar2(interp, name, NULL, obj, TCL_LEAVE_ERR_MSG) != NULL;
+    release_obj(obj);
+    if (!ok)
+        tcl_error(interp, PyExc_RuntimeError);
+    return ok ? 0 : -1;
+}
+
 static PyObject *
 tohil_setvar(PyObject *m, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"var", "value", NULL};
-    char *var = NULL;
-    PyObject *pyValue = NULL;
+    PyObject *var, *value;
     Tcl_Interp *interp = tohilstate(m)->interp;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sO", kwlist, &var, &pyValue))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "UO", kwlist, &var, &value))
         return NULL;
-
-    Tcl_Obj *tclValue = pyObjToTcl(interp, pyValue);
-
-    Tcl_Obj *obj = Tcl_SetVar2Ex(interp, var, NULL, tclValue, (TCL_LEAVE_ERR_MSG));
-
-    if (obj == NULL) {
-        char *errMsg = Tcl_GetString(Tcl_GetObjResult(interp));
-        PyErr_SetString(PyExc_RuntimeError, errMsg);
+    Tcl_Obj *name = variable_name(interp, var);
+    if (!name)
         return NULL;
-    }
+    int rc = set_variable(interp, name, value);
+    release_obj(name);
+    if (rc < 0)
+        return NULL;
     Py_RETURN_NONE;
 }
 
@@ -4388,42 +3018,20 @@ static PyObject *
 tohil_incr(PyObject *m, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"var", "incr", NULL};
-    char *var = NULL;
-    Tcl_WideInt wideValue = 0;
+    PyObject *var;
     long increment = 1;
     Tcl_Interp *interp = tohilstate(m)->interp;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|l", kwlist, &var, &increment))
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "U|l", kwlist, &var, &increment))
         return NULL;
-
-    Tcl_Obj *obj = Tcl_GetVar2Ex(interp, var, NULL, 0);
-    if (obj == NULL) {
-        wideValue = increment;
-        obj = Tcl_NewWideIntObj(wideValue);
-        if (Tcl_SetVar2Ex(interp, var, NULL, obj, (TCL_LEAVE_ERR_MSG)) == NULL) {
-            goto type_error;
-        }
-    } else {
-        if (Tcl_GetWideIntFromObj(interp, obj, &wideValue) == TCL_ERROR) {
-        type_error:
-            PyErr_SetString(PyExc_TypeError, Tcl_GetString(Tcl_GetObjResult(interp)));
-            return NULL;
-        }
-
-        wideValue += increment;
-
-        if (Tcl_IsShared(obj)) {
-            Tcl_DecrRefCount(obj);
-            obj = Tcl_DuplicateObj(obj);
-            Tcl_SetWideIntObj(obj, wideValue);
-            if (Tcl_SetVar2Ex(interp, var, NULL, obj, (TCL_LEAVE_ERR_MSG)) == NULL) {
-                goto type_error;
-            }
-        } else {
-            Tcl_SetWideIntObj(obj, wideValue);
-        }
-    }
-    return PyLong_FromLongLong(wideValue);
+    Tcl_Obj *name = variable_name(interp, var);
+    if (!name)
+        return NULL;
+    Tcl_Obj *obj = Tcl_ObjGetVar2(interp, name, NULL, 0);
+    PyObject *sum = obj ? increment_value(interp, obj, increment) : PyLong_FromLong(increment);
+    if (sum && set_variable(interp, name, sum) < 0)
+        Py_CLEAR(sum);
+    release_obj(name);
+    return sum;
 }
 
 // tohil.unset - from python unset a variable or array element in the tcl
@@ -4434,14 +3042,13 @@ static PyObject *
 tohil_unset(PyObject *m, PyObject *args, PyObject *kwargs)
 {
     Py_ssize_t objc = PyTuple_GET_SIZE(args);
-    int i;
     Tcl_Interp *interp = tohilstate(m)->interp;
-
-    // for each argument convert the python object to a tcl object
-    // and store it in the tcl object vector
-    for (i = 0; i < objc; i++) {
-        char *var = (char *)PyUnicode_1BYTE_DATA(PyTuple_GET_ITEM(args, i));
-        Tcl_UnsetVar(interp, var, 0);
+    for (Py_ssize_t i = 0; i < objc; i++) {
+        Tcl_Obj *name = variable_name(interp, PyTuple_GET_ITEM(args, i));
+        if (!name)
+            return NULL;
+        Tcl_UnsetVar(interp, Tcl_GetString(name), 0);
+        release_obj(name);
     }
 
     Py_RETURN_NONE;
@@ -4456,21 +3063,21 @@ static PyObject *
 tohil_subst(PyObject *m, PyObject *args, PyObject *kwargs)
 {
     static char *kwlist[] = {"string", "to", NULL};
-    char *string = NULL;
-    PyObject *to = NULL;
+    PyObject *string, *to = NULL;
     Tcl_Interp *interp = tohilstate(m)->interp;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|$O", kwlist, &string, &to)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "U|$O", kwlist, &string, &to))
         return NULL;
-    }
-    Tcl_Obj *obj = Tcl_SubstObj(interp, Tcl_NewStringObj(string, -1), TCL_SUBST_ALL);
-    if (obj == NULL) {
-        char *errMsg = Tcl_GetString(Tcl_GetObjResult(interp));
-        PyErr_SetString(PyExc_RuntimeError, errMsg);
+    Tcl_Obj *input = python_string(interp, string);
+    if (!input)
         return NULL;
-    }
-
-    return tohil_python_return(interp, TCL_OK, to, obj);
+    Tcl_Obj *obj = Tcl_SubstObj(interp, input, TCL_SUBST_ALL);
+    PyObject *result = NULL;
+    if (obj)
+        result = tohil_python_return(interp, TCL_OK, to, obj);
+    else
+        tcl_error(interp, PyExc_RuntimeError);
+    release_obj(input);
+    return result;
 }
 
 //
@@ -4481,40 +3088,21 @@ tohil_subst(PyObject *m, PyObject *args, PyObject *kwargs)
 static PyObject *
 tohil_call(PyObject *m, PyObject *args, PyObject *kwargs)
 {
-    Py_ssize_t objc = PyTuple_GET_SIZE(args);
-    int i;
-    PyObject *to = NULL;
     Tcl_Interp *interp = tohilstate(m)->interp;
-
-    //
-    // allocate an array of Tcl object pointers the same size
-    // as the number of arguments we received
-    Tcl_Obj **objv = (Tcl_Obj **)ckalloc(sizeof(Tcl_Obj *) * objc);
-
-    // PyObject_Print(kwargs, stdout, 0);
-
-    // we need to process kwargs to get the to
-    if (kwargs != NULL) {
-        to = PyDict_GetItemString(kwargs, "to");
+    // Historically call accepts and ignores keywords other than "to".
+    PyObject *to = kwargs ? PyDict_GetItemString(kwargs, "to") : NULL;
+    if (PyTuple_GET_SIZE(args) == 0) {
+        Tcl_ResetResult(interp);
+        return tohil_python_return(interp, TCL_OK, to, Tcl_GetObjResult(interp));
     }
-
-    // for each argument convert the python object to a tcl object
-    // and store it in the tcl object vector
-    for (i = 0; i < objc; i++) {
-        objv[i] = pyObjToTcl(interp, PyTuple_GET_ITEM(args, i));
-        Tcl_IncrRefCount(objv[i]);
-    }
-
-    // invoke tcl using the objv array we just constructed
-    int tcl_result = Tcl_EvalObjv(interp, objc, objv, 0);
-
-    // cleanup and free the objv
-    for (i = 0; i < objc; i++) {
-        Tcl_DecrRefCount(objv[i]);
-    }
-    ckfree(objv);
-
-    return tohil_python_return(interp, tcl_result, to, Tcl_GetObjResult(interp));
+    Tcl_Size objc;
+    Tcl_Obj **objv = object_vector(interp, args, &objc);
+    if (!objv)
+        return NULL;
+    int status = Tcl_EvalObjv(interp, objc, objv, 0);
+    PyObject *result = tohil_python_return(interp, status, to, Tcl_GetObjResult(interp));
+    release_vector(objv, objc);
+    return result;
 }
 
 //
@@ -4539,14 +3127,17 @@ tohil_result(PyObject *m, PyObject *args, PyObject *kwargs)
 /* Client data struct */
 typedef struct {
     PyObject *func;
+    PyThreadState *owner;
 } PythonCmd_ClientData;
 
 static void
 PythonCmdDelete(ClientData clientData)
 {
     PythonCmd_ClientData *data = (PythonCmd_ClientData *)clientData;
-    Py_XDECREF(data->func);
+    PyThreadState *prior = PyThreadState_Swap(data->owner);
+    Py_DECREF(data->func);
     PyMem_Free(data);
+    tohil_restore_subinterp(prior);
 }
 
 /* This is the Tcl command that acts as a wrapper for Python
@@ -4558,7 +3149,7 @@ PythonCmd(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *const ob
     PythonCmd_ClientData *data = (PythonCmd_ClientData *)clientData;
     PyObject *args, *res;
     int i;
-    Tcl_Obj *obj_res;
+
     PyThreadState *prior = tohil_swap_subinterp(interp);
 
     /* Create argument tuple (objv1, ..., objvN) */
@@ -4566,9 +3157,7 @@ PythonCmd(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *const ob
         return tohil_tcl_return(interp, prior, TCL_ERROR);
 
     for (i = 0; i < (objc - 1); i++) {
-        Tcl_DString ds;
-        PyObject *s = Py_BuildValue("s", tohil_TclObjToUTF8DString(interp, objv[i + 1], &ds));
-        Tcl_DStringFree(&ds);
+        PyObject *s = tcl_string(interp, objv[i + 1]);
         if (!s) {
             Py_DECREF(args);
             return tohil_tcl_return(interp, prior, TCL_ERROR);
@@ -4576,21 +3165,19 @@ PythonCmd(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *const ob
         PyTuple_SET_ITEM(args, i, s);
     }
 
-    res = PyObject_Call(data->func, args, NULL);
+    // A callback can delete or replace its own command.
+    PyObject *func = data->func;
+    Py_INCREF(func);
+    res = PyObject_Call(func, args, NULL);
+    Py_DECREF(func);
     Py_DECREF(args);
 
     if (res == NULL)
         return Tohil_ReturnExceptionToTcl(interp, prior, "error in python object call");
 
-    obj_res = _pyObjToTcl(interp, res);
-    if (obj_res == NULL) {
-        Py_DECREF(res);
-        return Tohil_ReturnExceptionToTcl(interp, prior, "error converting python object to tcl object");
-    }
-    Tcl_SetObjResult(interp, obj_res);
+    int status = set_python_result(interp, res);
     Py_DECREF(res);
-
-    return tohil_tcl_return(interp, prior, TCL_OK);
+    return tohil_tcl_return(interp, prior, status);
 }
 
 static PyObject *
@@ -4614,10 +3201,20 @@ tohil_register_callback(PyObject *m, PyObject *args, PyObject *kwargs)
     Tcl_DString ds;
     char *tcl_name = tohil_UTF8ToTclDString(interp, name, -1, &ds);
     data = PyMem_NEW(PythonCmd_ClientData, 1);
+    if (!data) {
+        Tcl_DStringFree(&ds);
+        return PyErr_NoMemory();
+    }
     Py_INCREF(callback);
     data->func = callback;
-    Tcl_CreateObjCommand(interp, tcl_name, PythonCmd, (ClientData)data, PythonCmdDelete);
+    data->owner = PyThreadState_Get();
+    Tcl_Command token = Tcl_CreateObjCommand(interp, tcl_name, PythonCmd, (ClientData)data, PythonCmdDelete);
     Tcl_DStringFree(&ds);
+    if (!token) {
+        PythonCmdDelete(data);
+        tcl_error(interp, PyExc_RuntimeError);
+        return NULL;
+    }
     Py_RETURN_NONE;
 }
 
@@ -4649,7 +3246,14 @@ static struct PyModuleDef_Slot tohil_slots[] = {
     {0, NULL},
 };
 
-// TODO: there should probably be some tcl deinit in the clear/free code
+static void
+tohil_mod_free(void *module)
+{
+    TohilModuleState *state = tohilstate((PyObject *)module);
+    if (state)
+        Py_CLEAR(state->owner);
+}
+
 static struct PyModuleDef TohilModule = {
     PyModuleDef_HEAD_INIT,
     // this comment helps clang-format
@@ -4658,6 +3262,7 @@ static struct PyModuleDef TohilModule = {
     .m_size = sizeof(TohilModuleState),
     .m_methods = TohilMethods,
     .m_slots = tohil_slots,
+    .m_free = tohil_mod_free,
 };
 
 /* Shared initialisation begins here */
@@ -4729,7 +3334,7 @@ Tohil_Init(Tcl_Interp *interp)
         status = Py_InitializeFromConfig(&config);
         PyConfig_Clear(&config);
         if (PyStatus_Exception(status)) {
-            Py_ExitStatusException(status);
+
             Tcl_SetResult(interp, "Python initialization failed using PyConfig", TCL_STATIC);
             return TCL_ERROR;
         }
@@ -4741,35 +3346,27 @@ Tohil_Init(Tcl_Interp *interp)
         if (!tohil_subinterp_is_set(interp)) {
             // printf("Tohil_Init: python is there already and tcl interpreter %p doesn't have a subinterp set, making a subinterpreter\n", interp);
             prior = tohil_setup_subinterp(interp, TclChild);
+            if (!prior)
+                return return_python_error(interp, NULL, "unable to create Python subinterpreter", 1);
         }
     }
 
     // stash the Tcl interpreter pointer so the python side can find it later
     PyObject *main_module = PyImport_AddModule("__main__");
-    PyObject *pCap = PyCapsule_New(interp, TCL_TCL_INTERP_CAPSULE_NAME, NULL);
-    if (PyObject_SetAttrString(main_module, TOHIL_TCL_INTERP_STASH_NAME, pCap) == -1) {
-        return tohil_tcl_return(interp, prior, TCL_ERROR);
+    PyObject *pCap = main_module ? PyCapsule_New(interp, TCL_TCL_INTERP_CAPSULE_NAME, NULL) : NULL;
+    if (!pCap || PyObject_SetAttrString(main_module, TOHIL_TCL_INTERP_STASH_NAME, pCap) < 0) {
+        Py_XDECREF(pCap);
+        return return_python_error(interp, prior, "unable to save Tcl interpreter", 1);
     }
     Py_DECREF(pCap);
 
-    // import tohil module
-    PyObject *pTohilModStr = PyUnicode_FromString("tohil");
-    PyObject *m = PyImport_Import(pTohilModStr);
-    Py_DECREF(pTohilModStr);
-
-    if (m == NULL) {
-        return Tohil_ReturnStartupExceptionToTcl(interp, prior, "unable to import tohil module to python interpreter");
-    }
-    // printf("Tohil_Init: imported tohil module\n");
-
-    // attach tohil module to __main__
-    const char *tohil_modname = PyModule_GetName(m);
-    if (tohil_modname != NULL) {
-        int ret = PyObject_SetAttrString(main_module, tohil_modname, m);
-        if (ret < 0) {
-            return Tohil_ReturnTclError(interp, prior, "unable to setattr tohil module to __main__");
-        }
-    }
+    PyObject *m = PyImport_ImportModule("tohil");
+    if (!m)
+        return return_python_error(interp, prior, "unable to import tohil module to python interpreter", 1);
+    int rc = PyObject_SetAttrString(main_module, "tohil", m);
+    Py_DECREF(m);
+    if (rc < 0)
+        return return_python_error(interp, prior, "unable to attach tohil to __main__", 1);
 
     // there's no more python stuff in this routine so we can
     // restore the python thread state to the caller's interp
@@ -4797,22 +3394,12 @@ Tohil_Init(Tcl_Interp *interp)
 int
 Tohil_Unload(Tcl_Interp *interp, int flags)
 {
-    Tcl_DeleteCommand(interp, "::tohil::eval");
-    Tcl_DeleteCommand(interp, "::tohil::exec");
-    Tcl_DeleteCommand(interp, "::tohil::call");
-    Tcl_DeleteCommand(interp, "::tohil::import");
-    Tcl_DeleteCommand(interp, "::tohil::interact");
-
-    if (flags & TCL_UNLOAD_DETACH_FROM_INTERPRETER) {
-        // printf("tohil unload detach from interpreter\n");
-    } else if (flags & TCL_UNLOAD_DETACH_FROM_PROCESS) {
-        // printf("tohil unload detach from process\n");
-        Py_FinalizeEx();
-    } else {
-        Tcl_SetResult(interp, "bug in tohil or some new feature of tcl unload it never heard of", TCL_STATIC);
-        return TCL_ERROR;
-    }
-    return TCL_OK;
+    // Deletion callbacks remain installed for the interpreter's lifetime.
+    // Unloading their library or finalizing a host Python runtime here
+    // would leave the surviving interpreter with invalid callbacks.
+    if (interp)
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("cannot unload tohil from a live interpreter", -1));
+    return TCL_ERROR;
 }
 
 //
@@ -4825,7 +3412,7 @@ static int
 tohil_mod_exec(PyObject *m)
 {
     Tcl_Interp *interp = NULL;
-    PyObject *pTohilModStr, *pTohilMod;
+    int created = 0;
 
     // if Tcl is the parent, it will have stashed an opaque
     // pointer to the Tcl interpreter in __main__'s dictionary.
@@ -4834,14 +3421,19 @@ tohil_mod_exec(PyObject *m)
     // and we'll need to create initialize the Tcl interpreter.
     //
     PyObject *main_module = PyImport_AddModule("__main__");
+    if (!main_module)
+        return -1;
     PyObject *pCap = PyObject_GetAttrString(main_module, TOHIL_TCL_INTERP_STASH_NAME);
     if (pCap == NULL) {
         // stashed attribute doesn't exist.
         // tcl interp hasn't been set up.
         // python is the parent.
         // create and initialize the tcl interpreter.
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError))
+            return -1;
         PyErr_Clear();
         interp = Tcl_CreateInterp();
+        created = 1;
 
         if (Tcl_Init(interp) != TCL_OK) {
             PyErr_SetString(PyExc_RuntimeError, "Tcl interpreter initialization failed");
@@ -4857,7 +3449,7 @@ tohil_mod_exec(PyObject *m)
         // as we need tohil's tcl package's tcl file(s) loaded,
         // not just the C extension part.
         if (Tcl_Eval(interp, "package require -exact tohil " PACKAGE_VERSION) == TCL_ERROR) {
-            PyErr_SetString(PyExc_RuntimeError, Tcl_GetString(Tcl_GetObjResult(interp)));
+            tcl_error(interp, PyExc_RuntimeError);
             goto fail;
         }
     } else {
@@ -4865,6 +3457,10 @@ tohil_mod_exec(PyObject *m)
         interp = PyCapsule_GetPointer(pCap, TCL_TCL_INTERP_CAPSULE_NAME);
         Py_DECREF(pCap);
     }
+    if (!interp)
+        goto fail;
+    static PyTypeObject *types[] = {&TohilTclObjType, &TohilTclDictType};
+    Tcl_SetAssocData(interp, TOHIL_ASSOC_TYPES, NULL, types);
     tohilstate(m)->interp = interp;
 
     // set the near-standard dunder version for our module (tohil._tohil)
@@ -4887,29 +3483,33 @@ tohil_mod_exec(PyObject *m)
         goto fail;
     }
 
-    // ..and stash a pointer to the tcl interpreter in a python
-    // capsule so we can find it when we're doing python stuff
-    // and need to talk to tcl
-    pCap = PyCapsule_New(interp, TCL_TCL_INTERP_CAPSULE_NAME, NULL);
-    if (PyObject_SetAttrString(m, TOHIL_TCL_INTERP_STASH_NAME, pCap) == -1) {
+    pCap = PyObject_GetAttrString(main_module, TOHIL_TCL_INTERP_STASH_NAME);
+    if (!pCap)
+        goto fail;
+    if (PyObject_SetAttrString(m, TOHIL_TCL_INTERP_STASH_NAME, pCap) < 0) {
         Py_DECREF(pCap);
         goto fail;
     }
-    Py_DECREF(pCap);
-    // tohil_dict_dump(TohilTclObjType.tp_dict);
-
-    // import tohil to get at the python parts
-    pTohilModStr = PyUnicode_FromString("tohil");
-    pTohilMod = PyImport_Import(pTohilModStr);
-    Py_DECREF(pTohilModStr);
-    if (pTohilMod == NULL) {
-        goto fail;
+    if (created) {
+        if (PyCapsule_SetContext(pCap, Tcl_GetCurrentThread()) < 0 ||
+            PyCapsule_SetDestructor(pCap, delete_python_interp) < 0) {
+            Py_DECREF(pCap);
+            goto fail;
+        }
+        Tcl_SetAssocData(interp, TOHIL_ASSOC_OWNER, NULL, pCap);
     }
-
+    tohilstate(m)->owner = pCap;
     return 0;
 
 fail:
-    Py_XDECREF(m);
+    if (created) {
+        PyObject *type, *value, *tb;
+        PyErr_Fetch(&type, &value, &tb);
+        if (PyObject_DelAttrString(main_module, TOHIL_TCL_INTERP_STASH_NAME) < 0)
+            PyErr_Clear();
+        Tcl_DeleteInterp(interp);
+        PyErr_Restore(type, value, tb);
+    }
     return -1;
 }
 

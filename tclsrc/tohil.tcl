@@ -13,7 +13,7 @@ namespace eval ::tohil {
 	namespace eval pychan {
 		namespace ensemble create -map {
 			initialize init
-			finalize close
+			finalize finalize
 			write write
 		}
 
